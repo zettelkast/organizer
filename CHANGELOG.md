@@ -1,5 +1,24 @@
 # Changelog
 
+## 2027-01-02 · Remove obsolete pre-redesign migration tests (`0008`, `0011`)
+
+Not committed yet.
+
+**Changes**
+
+- Removed `packages/db/src/migrate-0008.db.test.ts` and `packages/db/src/migrate-0011.db.test.ts`, which tested pre-redesign migrations against the deleted `folders` and `projects` tables after Stage 1 replaced `db/migrations/` with the clean-slate `0001_baseline.sql`. `packages/db/src/migrate.db.test.ts` remains as the migration runner test suite.
+
+**Verified**
+
+- `cd packages/db && ../../node_modules/.bin/tsc --noEmit` — exit 0
+- `cd packages/db && ./node_modules/.bin/vitest run` — exit 0 (`Test Files 1 skipped (1)`, `Tests 8 skipped (8)`, wall time `359ms`; `DB_TEST_ADMIN_URL` not set locally; `migrate.db.test.ts` passed 8/8 in CI)
+- `./node_modules/.bin/eslint packages/db` — exit 0 (`0 errors, 0 warnings`)
+- `./node_modules/.bin/prettier --check packages/db` — exit 0 (`All matched files use Prettier code style!`)
+
+**Open**
+
+- None.
+
 ## 2027-01-02 · Stage 4 — Rebuild All Full Screens in `apps/web` & Update Tests / E2E
 
 Not committed yet.
