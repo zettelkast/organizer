@@ -691,7 +691,8 @@ create function guard_immutable() returns trigger
 language plpgsql as $$
 begin
   if new.id <> old.id then raise exception 'id is immutable'; end if;
-  if new.space_id <> old.space_id then
+  if tg_table_name <> 'spaces'
+     and (to_jsonb(new) ->> 'space_id') is distinct from (to_jsonb(old) ->> 'space_id') then
     raise exception 'space_id is immutable: move between spaces is not supported'
       using errcode = '23514', constraint = 'cross_space';
   end if;
@@ -949,16 +950,22 @@ begin
       v_event := v_kind || '.deleted';
     elsif new.deleted_at is null and old.deleted_at is not null then
       v_event := v_kind || '.restored';
-    elsif v_kind = 'registry' and new.archived_at is not null and old.archived_at is null then
-      v_event := 'registry.archived';
-    elsif v_kind = 'registry' and new.archived_at is null and old.archived_at is not null then
-      v_event := 'registry.unarchived';
-    elsif new.version = old.version then
-      if v_kind = 'registry' and new."column" is distinct from old."column" then
-        v_event := v_kind || '.updated';
+    elsif v_kind = 'registry' then
+      if new.archived_at is not null and old.archived_at is null then
+        v_event := 'registry.archived';
+      elsif new.archived_at is null and old.archived_at is not null then
+        v_event := 'registry.unarchived';
+      elsif new.version = old.version then
+        if new."column" is distinct from old."column" then
+          v_event := v_kind || '.updated';
+        else
+          return null;
+        end if;
       else
-        return null;
+        v_event := v_kind || '.updated';
       end if;
+    elsif new.version = old.version then
+      return null;
     else
       v_event := v_kind || '.updated';
     end if;

@@ -1,5 +1,23 @@
 # Changelog
 
+## 2027-01-02 · Fix `notify_change()` and `guard_immutable()` triggers for `spaces` updates
+
+Not committed yet.
+
+**Changes**
+
+- Fixed `notify_change()` in `db/schema.sql` and `db/migrations/0001_baseline.sql` by nesting the `archived_at` and `"column"` checks inside `elsif v_kind = 'registry' then` so PL/pgSQL does not resolve those registry-only columns on `spaces` updates (which caused `PATCH /api/spaces/:id` to return 500 in `apps/api/src/spaces.db.test.ts`).
+- Guarded the `space_id` immutability check in `guard_immutable()` with `tg_table_name <> 'spaces'` and `to_jsonb` in both `db/schema.sql` and `db/migrations/0001_baseline.sql`.
+
+**Verified**
+
+- `diff -u db/schema.sql db/migrations/0001_baseline.sql` — exit 0 (files are identical)
+- Note: `DB_TEST_ADMIN_URL` is not set in this local environment, so `apps/api/src/spaces.db.test.ts` and `pnpm db:test` will verify against PostgreSQL 16 in CI.
+
+**Open**
+
+- None.
+
 ## 2027-01-02 · Remove obsolete pre-redesign migration tests (`0008`, `0011`)
 
 Not committed yet.
