@@ -1,14 +1,27 @@
 import type { Page, Route } from '@playwright/test';
-import type { Relay } from './collab-relay.ts';
 
 /**
- * A mocked Keycloak (discovery, authorize, token, revoke, end-session) and API for the e2e tests: no real
- * Keycloak in CI. The app is built with these URLs (playwright.config.ts `webServer.env`).
+ * A mocked Keycloak (discovery, authorize, token, revoke, end-session) and unified API for the e2e
+ * tests: no real Keycloak or backend in CI. The app is built with these URLs
+ * (playwright.config.ts `webServer.env`).
  */
 export const AUTHORITY = 'https://auth.e2e.test/realms/myapps';
 export const API = 'https://api.e2e.test';
 export const APP = 'http://localhost:4173';
 export const USER_KEY = `oidc.user:${AUTHORITY}:organizer`;
+
+export const USER_ID = '00000000-0000-4000-8000-000000000001';
+export const PERSONAL = '00000000-0000-4000-8000-000000000010';
+export const FAMILY = '00000000-0000-4000-8000-000000000020';
+
+export const CAL_DEFAULT = '00000000-0000-4000-8000-000000000101';
+export const STATUS_OPEN = '00000000-0000-4000-8000-000000000201';
+export const STATUS_IN_PROGRESS = '00000000-0000-4000-8000-000000000202';
+export const STATUS_DONE = '00000000-0000-4000-8000-000000000203';
+
+const NOW = '2026-06-15T10:00:00.000Z';
+const TODAY = '2026-06-15';
+const TOMORROW = '2026-06-16';
 
 const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
 
@@ -119,22 +132,35 @@ export async function mockOidc(
       const to = url.searchParams.get('post_logout_redirect_uri') ?? `${APP}/`;
       return route.fulfill({ status: 302, headers: { Location: to } });
     }
-    return route.fulfill({ status: 404, headers: cors });
+    return json(route, 404, { error: 'not_found' });
   });
   return seen;
 }
 
-/** Starts signed in: a stored user as oidc-client-ts writes it (shared localStorage). */
-export async function signedIn(page: Page) {
-  const t = tokens(3600);
+/** Seeds a signed-in OIDC user in localStorage before the page loads. */
+export async function signedIn(
+  page: Page,
+  opts: { expiresIn?: number; scope?: string; accessToken?: string } = {},
+) {
+  const now = Math.floor(Date.now() / 1000);
+  const expiresAt = now + (opts.expiresIn ?? 300);
+  const claims = {
+    iss: AUTHORITY,
+    sub: 'sub-alex',
+    aud: 'organizer',
+    iat: now,
+    exp: expiresAt,
+    name: 'Alex Morgan',
+    email: 'alex@example.com',
+  };
   const user = {
-    id_token: t.id_token,
-    access_token: t.access_token,
-    refresh_token: t.refresh_token,
+    id_token: jwt(claims),
+    access_token: opts.accessToken ?? jwt({ ...claims, azp: 'organizer', typ: 'Bearer' }),
+    refresh_token: 'refresh-seed',
     token_type: 'Bearer',
-    scope: t.scope,
-    profile: { sub: 'sub-alex', name: 'Alex Morgan' },
-    expires_at: Math.floor(Date.now() / 1000) + 3600,
+    scope: opts.scope ?? 'openid profile email offline_access',
+    profile: { sub: 'sub-alex', name: 'Alex Morgan', email: 'alex@example.com' },
+    expires_at: expiresAt,
   };
   await page.addInitScript(
     ({ key, value }) => {
@@ -147,1286 +173,1122 @@ export async function signedIn(page: Page) {
   );
 }
 
-export const PERSONAL = '00000000-0000-4000-8000-000000000001';
-export const FAMILY = '00000000-0000-4000-8000-000000000002';
-
-export interface ApiState {
-  preferences: { theme: string; weekStart: string; style: string };
-  spaces: {
-    id: string;
-    name: string;
-    role: string;
-    isPersonal: boolean;
-    version: number;
-    memberCount: number;
-  }[];
-  patches: unknown[];
-  /** Content of every space (lists step): projects, tasks; requests recorded. */
-  projects: Record<string, unknown>[];
-  tasks: Record<string, unknown>[];
-  /** `POST /api/projects|…/move` and task PATCH bodies, in order. */
-  writes: { method: string; path: string; body: unknown }[];
-  /** Project → task links (task card step). */
-  links: { id: string; projectId: string; taskId: string }[];
-  /** Events (agenda and calendar step), wall clock in UTC (the e2e browser zone). */
-  events: E2eEvent[];
-  /** Documents (editor step): metadata; the text is in the collab relay. */
-  documents: Record<string, unknown>[];
-  /** Project → document links. */
-  docLinks: { id: string; projectId: string; docId: string }[];
-  /** The in-process collab relay (revisions, preview content), when the spec started one. */
-  relay?: Relay;
-  /** Inbox items (API shape, `e2eInbox`), areas, archive, trash and Resources root entries. */
-  inbox: Record<string, unknown>[];
-  areas: Record<string, unknown>[];
-  archive: Record<string, unknown>[];
-  trash: Record<string, unknown>[];
-  resources: Record<string, unknown>[];
-  /** Answer every request with this status (e.g. 401). */
-  failWith?: number;
-  /** The mock's clock (ISO instant) for the agenda's today; default the real time (visual snapshots freeze it). */
-  now?: string;
-  /** Space members (`GET …/members`) and former members (`?former=true`); default none. */
-  members: Record<string, unknown>[];
-  formerMembers: Record<string, unknown>[];
-  /** `GET /api/search` hits (Zod `SearchItem`), answered for any `q`; default none. */
-  search: Record<string, unknown>[];
+export interface MockSpace {
+  id: string;
+  name: string;
+  isPersonal: boolean;
+  role: 'owner' | 'editor' | 'viewer';
+  version: number;
+  memberCount: number;
 }
 
-export async function mockApi(
-  page: Page,
-  init: {
-    theme?: string;
-    style?: string;
-    failWith?: number;
-    /** The Family space's role (default editor). */
-    familyRole?: string;
-    projects?: Record<string, unknown>[];
-    tasks?: Record<string, unknown>[];
-    events?: E2eEvent[];
-    documents?: Record<string, unknown>[];
-    relay?: Relay;
-    inbox?: Record<string, unknown>[];
-    areas?: Record<string, unknown>[];
-    archive?: Record<string, unknown>[];
-    trash?: Record<string, unknown>[];
-    resources?: Record<string, unknown>[];
-    now?: string;
-    members?: Record<string, unknown>[];
-    formerMembers?: Record<string, unknown>[];
-    search?: Record<string, unknown>[];
-  } = {},
-): Promise<ApiState> {
-  const state: ApiState = {
-    preferences: { theme: init.theme ?? 'light', weekStart: 'monday', style: init.style ?? 'calm' },
-    spaces: [
-      {
-        id: FAMILY,
-        name: 'Family',
-        role: init.familyRole ?? 'editor',
-        isPersonal: false,
-        version: 1,
-        memberCount: 4,
-      },
-      {
-        id: PERSONAL,
-        name: 'Personal',
-        role: 'owner',
-        isPersonal: true,
-        version: 1,
-        memberCount: 1,
-      },
-    ],
-    patches: [],
-    projects: init.projects ?? [],
-    tasks: init.tasks ?? [],
-    writes: [],
-    links: [],
-    events: init.events ?? [],
-    documents: init.documents ?? [],
-    docLinks: [],
-    relay: init.relay,
-    inbox: init.inbox ?? [],
-    areas: init.areas ?? [],
-    archive: init.archive ?? [],
-    trash: init.trash ?? [],
-    resources: init.resources ?? [],
-    failWith: init.failWith,
-    now: init.now,
-    members: init.members ?? [],
-    formerMembers: init.formerMembers ?? [],
-    search: init.search ?? [],
+export interface MockEntity {
+  id: string;
+  spaceId: string;
+  parentId: string | null;
+  paraRole: 'inbox' | 'project' | 'area' | 'resource';
+  title: string;
+  description: string;
+  position: string;
+  column: 0 | 1;
+  homeChangedAt: string;
+  activityAt: string;
+  hasDoc: boolean;
+  contentText: string | null;
+  contentUpdatedAt: string | null;
+  isTask: boolean;
+  task: {
+    defaultAssigneeIds: string[];
+    repeatRule: string | null;
+    repeatStart: string | null;
+    repeatMode: 'by_schedule' | 'from_completion' | 'ask';
+  } | null;
+  event: {
+    calendarId: string;
+    allDay: boolean;
+    startLocal: string | null;
+    endLocal: string | null;
+    startDate: string | null;
+    endDate: string | null;
+    timezone: string | null;
+    rrule: string | null;
+    exceptions: Record<string, unknown>;
+    location: string | null;
+    startAt: string | null;
+    endAt: string | null;
+    recurrenceEndAt: string | null;
+  } | null;
+  project: {
+    projectStatus: 'active' | 'completed';
+    deadline: string | null;
+  } | null;
+  version: number;
+  createdAt: string;
+  createdBy: string | null;
+  updatedAt: string;
+  updatedBy: string | null;
+  archivedAt: string | null;
+  archivedBy: string | null;
+  deletedAt: string | null;
+  deletedBy: string | null;
+}
+
+export interface MockCalendar {
+  id: string;
+  spaceId: string;
+  name: string;
+  color: string;
+  timezone: string;
+  isDefault: boolean;
+  position: string;
+  createdAt: string;
+  createdBy: string | null;
+  updatedAt: string;
+  updatedBy: string | null;
+  deletedAt: string | null;
+  deletedBy: string | null;
+  isVisible?: boolean;
+  colorOverride?: string | null;
+}
+
+export interface MockTaskStatus {
+  id: string;
+  spaceId: string;
+  name: string;
+  category: 'open' | 'in_progress' | 'done' | 'skipped';
+  color: string;
+  position: string;
+  isDefault: boolean;
+  createdAt: string;
+}
+
+export interface MockTaskInstance {
+  id: string;
+  spaceId: string;
+  entityId: string;
+  statusId: string;
+  status?: MockTaskStatus;
+  occurrenceIndex: number;
+  dueDate: string | null;
+  completedAt: string | null;
+  completedBy: string | null;
+  assignees: string[];
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MockExecutionLog {
+  id: string;
+  spaceId: string;
+  entityId: string;
+  instanceId: string;
+  fromStatusId: string | null;
+  toStatusId: string;
+  changedBy: string | null;
+  changedAt: string;
+  note: string | null;
+}
+
+export interface MockTimeLog {
+  id: string;
+  spaceId: string;
+  entityId: string;
+  instanceId: string | null;
+  eventEntityId: string | null;
+  userId: string;
+  startedAt: string;
+  endedAt: string;
+  durationSeconds: number;
+  note: string | null;
+  createdAt: string;
+}
+
+export interface MockLink {
+  id: string;
+  spaceId: string;
+  sourceId: string;
+  targetId: string;
+  position: string;
+  createdBy: string | null;
+  createdAt: string;
+}
+
+export interface MockActivityEntry {
+  id: string;
+  spaceId: string;
+  entityType: 'space' | 'registry';
+  entityId: string;
+  version: number;
+  op: 'create' | 'update' | 'delete' | 'restore';
+  source: 'user' | 'system' | 'checkpoint' | 'manual';
+  changedFields: string[];
+  actorId: string | null;
+  createdAt: string;
+  restoredFrom: number | null;
+  undidVersion: number | null;
+  title?: string | null;
+  paraRole?: 'inbox' | 'project' | 'area' | 'resource' | null;
+}
+
+let seq = 1000;
+function nextUuid(): string {
+  seq += 1;
+  return `00000000-0000-4000-8000-${String(seq).padStart(12, '0')}`;
+}
+
+export function makeEntity(overrides: Partial<MockEntity> & { title: string }): MockEntity {
+  const isTask = overrides.isTask ?? false;
+  const paraRole = overrides.paraRole ?? 'inbox';
+  return {
+    id: overrides.id ?? nextUuid(),
+    spaceId: overrides.spaceId ?? PERSONAL,
+    parentId: overrides.parentId ?? null,
+    paraRole,
+    title: overrides.title,
+    description: overrides.description ?? '',
+    position: overrides.position ?? 'a0',
+    column: overrides.column ?? 0,
+    homeChangedAt: overrides.homeChangedAt ?? NOW,
+    activityAt: overrides.activityAt ?? NOW,
+    hasDoc: overrides.hasDoc ?? false,
+    contentText: overrides.contentText ?? null,
+    contentUpdatedAt: overrides.contentUpdatedAt ?? null,
+    isTask,
+    task:
+      overrides.task !== undefined
+        ? overrides.task
+        : isTask
+          ? {
+              defaultAssigneeIds: [],
+              repeatRule: null,
+              repeatStart: null,
+              repeatMode: 'by_schedule',
+            }
+          : null,
+    event: overrides.event ?? null,
+    project:
+      overrides.project !== undefined
+        ? overrides.project
+        : paraRole === 'project'
+          ? { projectStatus: 'active', deadline: null }
+          : null,
+    version: overrides.version ?? 1,
+    createdAt: overrides.createdAt ?? NOW,
+    createdBy: overrides.createdBy !== undefined ? overrides.createdBy : USER_ID,
+    updatedAt: overrides.updatedAt ?? NOW,
+    updatedBy: overrides.updatedBy !== undefined ? overrides.updatedBy : USER_ID,
+    archivedAt: overrides.archivedAt ?? null,
+    archivedBy: overrides.archivedBy ?? null,
+    deletedAt: overrides.deletedAt ?? null,
+    deletedBy: overrides.deletedBy ?? null,
   };
-  if (init.relay)
-    init.relay.bumpVersion = (id) => {
-      const d = state.documents.find((x) => x.id === id);
-      if (!d) return 1;
-      d.version = Number(d.version) + 1;
-      return Number(d.version);
-    };
-  const me = () => ({
-    id: '00000000-0000-4000-8000-0000000000aa',
+}
+
+export interface ApiMockOptions {
+  theme?: 'light' | 'dark' | 'system';
+  style?: 'calm' | 'vivid';
+  spaces?: MockSpace[];
+  entities?: MockEntity[];
+  calendars?: MockCalendar[];
+  taskStatuses?: MockTaskStatus[];
+  taskInstances?: MockTaskInstance[];
+  executionLogs?: MockExecutionLog[];
+  timeLogs?: MockTimeLog[];
+  links?: MockLink[];
+  activity?: MockActivityEntry[];
+}
+
+export interface ApiMock {
+  spaces: MockSpace[];
+  patches: unknown[];
+  entities: MockEntity[];
+  calendars: MockCalendar[];
+  taskStatuses: MockTaskStatus[];
+  taskInstances: MockTaskInstance[];
+  executionLogs: MockExecutionLog[];
+  timeLogs: MockTimeLog[];
+  links: MockLink[];
+  activity: MockActivityEntry[];
+}
+
+export async function mockApi(page: Page, opts: ApiMockOptions = {}): Promise<ApiMock> {
+  const me = {
+    id: USER_ID,
     name: 'Alex Morgan',
     displayName: 'Alex Morgan',
-    customName: null,
+    customName: null as string | null,
     email: 'alex@example.com',
     emailVerified: true,
-    avatarUrl: null,
-    preferences: state.preferences,
+    avatarUrl: null as string | null,
     personalSpaceId: PERSONAL,
-  });
-  // The live stream stays open (route.fulfill can only send a finished body): `fetch` of
-  // `/api/stream` is answered in the page by a ReadableStream; `pushStream` writes a message to it.
-  await page.addInitScript((api: string) => {
-    const w = window as unknown as {
-      __streams: ReadableStreamDefaultController<Uint8Array>[];
-      __streamConnects: number;
-      __pushStream: (m: unknown) => void;
-    };
-    w.__streams = [];
-    w.__streamConnects = 0;
-    const enc = new TextEncoder();
-    const send = (c: ReadableStreamDefaultController<Uint8Array>, m: unknown) =>
-      c.enqueue(enc.encode(`data: ${JSON.stringify(m)}\n\n`));
-    w.__pushStream = (m) => w.__streams.forEach((c) => send(c, m));
-    const real = window.fetch.bind(window);
-    window.fetch = (input, init) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url !== `${api}/api/stream`) return real(input, init);
-      w.__streamConnects += 1;
-      const body = new ReadableStream<Uint8Array>({
-        start(c) {
-          w.__streams.push(c);
-          send(c, { type: 'ready' });
+    preferences: {
+      theme: opts.theme ?? 'light',
+      style: opts.style ?? 'calm',
+      weekStart: 'monday' as 'monday' | 'sunday' | 'saturday',
+      dateFormat: 'dmy' as 'dmy' | 'mdy' | 'iso',
+      timeFormat: '24h' as '24h' | '12h',
+    },
+  };
+
+  const spaces: MockSpace[] = opts.spaces
+    ? [...opts.spaces]
+    : [
+        {
+          id: PERSONAL,
+          name: 'Personal',
+          isPersonal: true,
+          role: 'owner',
+          version: 1,
+          memberCount: 1,
         },
-      });
-      return Promise.resolve(
-        new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
-      );
-    };
-  }, API);
+        {
+          id: FAMILY,
+          name: 'Family',
+          isPersonal: false,
+          role: 'editor',
+          version: 1,
+          memberCount: 4,
+        },
+      ];
+
+  const calendars: MockCalendar[] = opts.calendars
+    ? [...opts.calendars]
+    : [
+        {
+          id: CAL_DEFAULT,
+          spaceId: PERSONAL,
+          name: 'Personal',
+          color: 'cobalt',
+          timezone: 'UTC',
+          isDefault: true,
+          position: 'a0',
+          createdAt: NOW,
+          createdBy: USER_ID,
+          updatedAt: NOW,
+          updatedBy: USER_ID,
+          deletedAt: null,
+          deletedBy: null,
+          isVisible: true,
+          colorOverride: null,
+        },
+      ];
+
+  const taskStatuses: MockTaskStatus[] = opts.taskStatuses
+    ? [...opts.taskStatuses]
+    : [
+        {
+          id: STATUS_OPEN,
+          spaceId: PERSONAL,
+          name: 'To Do',
+          category: 'open',
+          color: 'slate',
+          position: 'a0',
+          isDefault: true,
+          createdAt: NOW,
+        },
+        {
+          id: STATUS_IN_PROGRESS,
+          spaceId: PERSONAL,
+          name: 'In Progress',
+          category: 'in_progress',
+          color: 'cobalt',
+          position: 'a1',
+          isDefault: false,
+          createdAt: NOW,
+        },
+        {
+          id: STATUS_DONE,
+          spaceId: PERSONAL,
+          name: 'Done',
+          category: 'done',
+          color: 'emerald',
+          position: 'a2',
+          isDefault: false,
+          createdAt: NOW,
+        },
+      ];
+
+  const entities: MockEntity[] = opts.entities ? [...opts.entities] : [];
+  const taskInstances: MockTaskInstance[] = opts.taskInstances ? [...opts.taskInstances] : [];
+  const executionLogs: MockExecutionLog[] = opts.executionLogs ? [...opts.executionLogs] : [];
+  const timeLogs: MockTimeLog[] = opts.timeLogs ? [...opts.timeLogs] : [];
+  const links: MockLink[] = opts.links ? [...opts.links] : [];
+  const activity: MockActivityEntry[] = opts.activity ? [...opts.activity] : [];
+  const patches: unknown[] = [];
+
+  const statusById = (id: string) => taskStatuses.find((s) => s.id === id);
+
   await page.route(`${API}/**`, async (route) => {
     const req = route.request();
-    const path = new URL(req.url()).pathname;
-    if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
-    if (state.failWith) return json(route, state.failWith, { error: 'unauthorized' });
-    if (path === '/api/me' && req.method() === 'GET') return json(route, 200, me());
-    if (path === '/api/me' && req.method() === 'PATCH') {
-      const body = req.postDataJSON() as { preferences?: Partial<ApiState['preferences']> };
-      state.patches.push(body);
-      state.preferences = { ...state.preferences, ...body.preferences };
-      return json(route, 200, me());
-    }
-    if (path === '/api/spaces' && req.method() === 'GET')
-      return json(route, 200, { spaces: state.spaces });
-    // the space switcher's "Deleted spaces" count
-    if (path === '/api/spaces/trash' && req.method() === 'GET')
-      return json(route, 200, { spaces: [] });
-    if (path === '/api/search' && req.method() === 'GET')
-      return json(route, 200, { items: state.search, nextCursor: null, textSearched: true });
-    if (path === '/api/spaces' && req.method() === 'POST') {
-      const { name } = req.postDataJSON() as { name: string };
-      const id = `00000000-0000-4000-8000-${String(state.spaces.length + 10).padStart(12, '0')}`;
-      const space = { id, name, role: 'owner', isPersonal: false, version: 1 };
-      state.spaces.push({ ...space, memberCount: 1 });
-      return json(route, 201, space);
-    }
-    const content = await contentRoute(state, req.method(), new URL(req.url()), req.postDataJSON());
-    if (content) return json(route, content.status, content.body);
-    return json(route, 404, { error: 'not_found' });
-  });
-  return state;
-}
+    const url = new URL(req.url());
+    const method = req.method();
+    const path = url.pathname;
 
-const TS = '2026-12-01T10:00:00.000Z';
-const base = (id: string, spaceId: string) => ({
-  id,
-  spaceId,
-  version: 1,
-  createdAt: TS,
-  updatedAt: TS,
-  createdBy: null,
-  updatedBy: null,
-  archivedAt: null,
-  archivedBy: null,
-});
+    if (method === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
 
-/** A project as the API returns it (list entries add the card fields). */
-export function e2eProject(n: number, title: string, spaceId = FAMILY) {
-  return {
-    ...base(`00000000-0000-4000-8000-${String(1000 + n).padStart(12, '0')}`, spaceId),
-    title,
-    description: '',
-    deadline: null,
-    status: 'active',
-    completedAt: null,
-    position: `a${n}`,
-    column: 0,
-    activityAt: TS,
-  };
-}
-
-/** A Tasks view entry. */
-export function e2eTask(n: number, title: string) {
-  return {
-    id: `00000000-0000-4000-8000-${String(3000 + n).padStart(12, '0')}`,
-    title,
-    description: '',
-    links: [],
-    status: 'todo',
-    done: false,
-    dueDate: null,
-    home: 'tasks',
-    folderId: null,
-    homePath: [],
-    assignee: null,
-    repeatRule: null,
-    repeatMode: 'by_schedule',
-    completedAt: null,
-    version: 1,
-    createdAt: TS,
-    updatedAt: TS,
-  };
-}
-
-const card = { openTasks: [], openTaskCount: 0, docCount: 0, upcomingEventCount: 0, areas: [] };
-
-/** An event of the mocked API: timed, in UTC; `rrule` only `FREQ=WEEKLY` (or none). */
-export interface E2eEvent {
-  id: string;
-  title: string;
-  startLocal: string;
-  endLocal: string;
-  rrule: string | null;
-  version: number;
-  /** Moved occurrences ("Only this event"): key → new local times. */
-  exceptions: Record<string, { fields: { startLocal: string; endLocal: string } }>;
-  /** An all-day event (2026-12-30): its dates, end inclusive (`startLocal`/`endLocal` unused). */
-  allDay?: boolean;
-  startDate?: string | null;
-  endDate?: string | null;
-}
-
-/** An all-day event over `startDate`–`endDate` (end inclusive). */
-export function e2eAllDayEvent(
-  n: number,
-  title: string,
-  startDate: string,
-  endDate: string,
-): E2eEvent {
-  return {
-    ...e2eEvent(n, title, `${startDate}T00:00`, `${endDate}T00:00`),
-    allDay: true,
-    startDate,
-    endDate,
-  };
-}
-
-export function e2eEvent(
-  n: number,
-  title: string,
-  startLocal: string,
-  endLocal: string,
-  rrule: string | null = null,
-): E2eEvent {
-  return {
-    id: `00000000-0000-4000-8000-${String(5000 + n).padStart(12, '0')}`,
-    title,
-    startLocal,
-    endLocal,
-    rrule,
-    version: 1,
-    exceptions: {},
-  };
-}
-
-const iso = (local: string) => `${local}:00.000Z`;
-const addDaysIso = (date: string, n: number) =>
-  new Date(Date.parse(`${date}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
-
-function fullEvent(e: E2eEvent) {
-  return {
-    ...base(e.id, FAMILY),
-    version: e.version,
-    home: 'calendar',
-    folderId: null,
-    title: e.title,
-    description: '',
-    ...(e.allDay
-      ? {
-          allDay: true,
-          startLocal: null,
-          endLocal: null,
-          startDate: e.startDate,
-          endDate: e.endDate,
-          startsAt: `${e.startDate}T00:00:00.000Z`,
-          endsAt: `${addDaysIso(e.endDate ?? '', 1)}T00:00:00.000Z`,
-          recurrenceEndsAt: e.rrule ? null : `${addDaysIso(e.endDate ?? '', 1)}T00:00:00.000Z`,
-        }
-      : {
-          allDay: false,
-          startLocal: e.startLocal,
-          endLocal: e.endLocal,
-          startDate: null,
-          endDate: null,
-          startsAt: iso(e.startLocal),
-          endsAt: iso(e.endLocal),
-          recurrenceEndsAt: e.rrule ? null : iso(e.endLocal),
-        }),
-    timezone: 'UTC',
-    rrule: e.rrule,
-    exceptions: e.exceptions,
-    location: null,
-    position: 'a0',
-  };
-}
-
-/** The occurrences of the events overlapping `[from, to)` (dates, UTC). */
-function occurrences(state: ApiState, from: string, to: string) {
-  const out: Record<string, unknown>[] = [];
-  for (const e of state.events) {
-    if (e.allDay && e.startDate && e.endDate) {
-      if (e.endDate < from || e.startDate >= to) continue;
-      out.push({
-        eventId: e.id,
-        key: e.startDate,
-        title: e.title,
-        startsAt: `${e.startDate}T00:00:00.000Z`,
-        endsAt: `${addDaysIso(e.endDate, 1)}T00:00:00.000Z`,
-        allDay: true,
-        startDate: e.startDate,
-        endDate: e.endDate,
-        timezone: 'UTC',
-        recurring: false,
-        modified: false,
-        location: null,
-        home: 'calendar',
-      });
-      continue;
-    }
-    const span = Date.parse(iso(e.endLocal)) - Date.parse(iso(e.startLocal));
-    const starts: string[] = [];
-    if (e.rrule) {
-      for (let d = e.startLocal.slice(0, 10); d < to; d = addDaysIso(d, 7))
-        starts.push(`${d}${e.startLocal.slice(10)}`);
-    } else starts.push(e.startLocal);
-    for (const key of starts) {
-      const moved = e.exceptions[key]?.fields;
-      const start = moved?.startLocal ?? key;
-      const end =
-        moved?.endLocal ?? new Date(Date.parse(iso(key)) + span).toISOString().slice(0, 16);
-      if (end.slice(0, 10) < from || start.slice(0, 10) >= to) continue;
-      out.push({
-        eventId: e.id,
-        key,
-        title: e.title,
-        startsAt: iso(start),
-        endsAt: iso(end),
-        allDay: false,
-        timezone: 'UTC',
-        recurring: e.rrule !== null,
-        modified: moved !== undefined,
-        location: null,
-        home: 'calendar',
-      });
-    }
-  }
-  return out.sort((a, b) => (String(a.startsAt) < String(b.startsAt) ? -1 : 1));
-}
-
-/** Projects / areas in a list's order: manual = (column, position); title; others by position. */
-function sortCards(cards: Record<string, unknown>[], sort: string | null) {
-  const key = (p: Record<string, unknown>) =>
-    sort === 'title'
-      ? String(p.title)
-      : sort === 'manual' || sort === null
-        ? `${Number(p.column ?? 0)}:${String(p.position)}`
-        : String(p.position);
-  return [...cards].sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
-}
-
-/** Content routes of the lists step; null when not handled. */
-async function contentRoute(
-  state: ApiState,
-  method: string,
-  url: URL,
-  body: unknown,
-): Promise<{ status: number; body: unknown } | null> {
-  const path = url.pathname;
-  const page = (items: unknown[]) => ({ status: 200, body: { items, nextCursor: null } });
-  if (/^\/api\/spaces\/[^/]+\/projects$/.test(path) && method === 'GET') {
-    if (url.searchParams.get('status') === 'completed') return page([]);
-    const sort = url.searchParams.get('sort');
-    const items = sortCards(state.projects, sort);
-    if (url.searchParams.get('order') === 'desc' && sort !== 'manual') items.reverse();
-    return page(items.map((p) => ({ ...p, ...card })));
-  }
-  if (/^\/api\/spaces\/[^/]+\/areas$/.test(path) && method === 'GET')
-    return page(
-      sortCards(state.areas, url.searchParams.get('sort')).map((a) => ({
-        ...a,
-        openTasks: [],
-        openTaskCount: 0,
-        docCount: 0,
-        upcomingEventCount: 0,
-        projects: [],
-      })),
-    );
-  if (/^\/api\/spaces\/[^/]+\/tasks$/.test(path) && method === 'GET') {
-    // the Tasks view's status and project filters (the other filters are not modelled)
-    const status = url.searchParams.get('status')?.split(',');
-    const includeDone = url.searchParams.get('includeDone') === 'true';
-    const projectId = url.searchParams.get('projectId');
-    return page(
-      state.tasks.filter((t) => {
-        const s = String(t.status);
-        if (status ? !status.includes(s) : !includeDone && s === 'done') return false;
-        if (projectId && !state.links.some((l) => l.projectId === projectId && l.taskId === t.id))
-          return false;
-        return true;
-      }),
-    );
-  }
-  if (/^\/api\/spaces\/[^/]+\/inbox$/.test(path) && method === 'GET') return page(state.inbox);
-  if (/^\/api\/spaces\/[^/]+\/counts$/.test(path) && method === 'GET')
-    return {
-      status: 200,
-      body: {
-        inbox: state.inbox.length,
-        inboxReady: state.inbox.filter((i) => i.type !== 'inbox').length,
-        projects: state.projects.filter((p) => p.status !== 'completed').length,
-        areas: state.areas.length,
-        tasks: state.tasks.filter((t) => t.status !== 'done').length,
-      },
-    };
-  // Capture and classify (capture-classify PR 12): a neutral entry, its type change (single and
-  // batch, the Inbox row switches kind) and Ready (single and batch: it leaves the Inbox)
-  const homeOf = (kind: unknown) =>
-    kind === 'task' ? 'tasks' : kind === 'event' ? 'calendar' : 'resources';
-  const asKind = (row: Record<string, unknown>, kind: string) => {
-    const template = e2eInbox(String(row.spaceId)).find((i) => i.type === kind);
-    const title =
-      String(row.title ?? '') || String(row.description ?? '').split('\n')[0] || 'Untitled';
-    const next: Record<string, unknown> =
-      kind === 'inbox'
-        ? {
-            ...base(String(row.id), String(row.spaceId)),
-            type: 'inbox',
-            home: 'inbox',
-            folderId: null,
-            title,
-            description: '',
-            links: row.links ?? [],
+    // Check Bearer token expiration so expired-session tests receive 401
+    const authHeader = req.headers()['authorization'];
+    if (authHeader?.startsWith('Bearer ')) {
+      const tok = authHeader.slice(7);
+      const parts = tok.split('.');
+      if (parts.length === 3 && parts[1]) {
+        try {
+          const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+            exp?: number;
+          };
+          if (typeof payload.exp === 'number' && payload.exp <= Math.floor(Date.now() / 1000)) {
+            return json(route, 401, { error: 'unauthorized' });
           }
-        : { ...template, id: row.id, title, links: row.links ?? [] };
-    next.version = Number(row.version) + 1;
-    state.inbox = state.inbox.map((i) => (i.id === row.id ? next : i));
-    return next;
-  };
-  if (path === '/api/inbox-entries' && method === 'POST') {
-    const b = body as { spaceId: string; title?: string; description?: string };
-    const n = state.inbox.length + state.writes.length + 1;
-    const entry = {
-      ...base(`00000000-0000-4000-8000-${String(8800 + n).padStart(12, '0')}`, b.spaceId),
-      type: 'inbox',
-      home: 'inbox',
-      folderId: null,
-      title: b.title ?? '',
-      description: b.description ?? '',
-      links: [],
-    };
-    state.inbox.unshift(entry);
-    state.writes.push({ method, path, body });
-    return { status: 201, body: entry };
-  }
-  const entryGet = /^\/api\/inbox-entries\/([^/]+)$/.exec(path);
-  if (entryGet && method === 'GET') {
-    const e = state.inbox.find((i) => i.id === entryGet[1]);
-    return e ? { status: 200, body: e } : { status: 404, body: { error: 'not_found' } };
-  }
-  const kindOne = /^\/api\/items\/([0-9a-f-]{36})\/kind$/.exec(path);
-  if (kindOne && method === 'POST') {
-    const row = state.inbox.find((i) => i.id === kindOne[1]);
-    if (!row) return { status: 404, body: { error: 'not_found' } };
-    state.writes.push({ method, path, body });
-    const previousKind = row.type;
-    const item = asKind(row, (body as { kind: string }).kind);
-    return { status: 200, body: { item, previousKind, carried: ['title'], warnings: [] } };
-  }
-  if (path === '/api/items/kind-batch' && method === 'POST') {
-    state.writes.push({ method, path, body });
-    const b = body as { items: { id: string; kind: string }[] };
-    return {
-      status: 200,
-      body: {
-        results: b.items.map((e) => {
-          const row = state.inbox.find((i) => i.id === e.id);
-          if (!row) return { error: 'not_found' };
-          const previousKind = row.type;
-          return { ok: true, item: asKind(row, e.kind), previousKind, carried: [], warnings: [] };
-        }),
-      },
-    };
-  }
-  const sendOne = (e: { id: string; folderId?: string | null }) => {
-    const row = state.inbox.find((i) => i.id === e.id);
-    if (!row) return { error: 'not_in_inbox' };
-    if (row.type === 'inbox') return { error: 'not_classified' };
-    state.inbox = state.inbox.filter((i) => i !== row);
-    const item: Record<string, unknown> = { ...row };
-    delete item.type;
-    delete item.links;
-    const sent = {
-      ...item,
-      home: homeOf(row.type),
-      folderId: e.folderId ?? null,
-      version: Number(row.version) + 1,
-    };
-    if (row.type === 'task') state.tasks.push(sent);
-    return { ok: true, item: sent };
-  };
-  const sendPath = /^\/api\/items\/([0-9a-f-]{36})\/send$/.exec(path);
-  if (sendPath && method === 'POST') {
-    state.writes.push({ method, path, body });
-    const r = sendOne({ id: sendPath[1]!, ...(body as object) });
-    return 'error' in r ? { status: 409, body: r } : { status: 200, body: r.item };
-  }
-  if (path === '/api/items/send-batch' && method === 'POST') {
-    state.writes.push({ method, path, body });
-    const b = body as { items: { id: string; folderId?: string | null }[] };
-    return { status: 200, body: { results: b.items.map(sendOne) } };
-  }
-  const itemMove = /^\/api\/(tasks|documents|events)\/([^/]+)\/move$/.exec(path);
-  if (itemMove && method === 'POST') {
-    state.writes.push({ method, path, body });
-    const [, plural, id] = itemMove;
-    const b = (body ?? {}) as { home?: string; folderId?: string | null };
-    if (b.home === 'inbox') {
-      const task = plural === 'tasks' ? state.tasks.find((t) => t.id === id) : undefined;
-      if (task) {
-        state.tasks = state.tasks.filter((t) => t.id !== id);
-        const restored = { ...task, type: 'task', home: 'inbox', folderId: null, links: [] };
-        state.inbox = [restored, ...state.inbox];
-        return { status: 200, body: restored };
+        } catch {
+          // ignore malformed mock tokens
+        }
       }
     }
-    return { status: 200, body: { id, home: b.home ?? 'inbox', folderId: b.folderId ?? null } };
-  }
-  // Inbox row menu: Delete (to the Trash) and its Undo (restore) of an Inbox item
-  const itemDelete = /^\/api\/(tasks|documents|events|inbox-entries)\/([^/]+)$/.exec(path);
-  if (itemDelete && method === 'DELETE' && state.inbox.some((i) => i.id === itemDelete[2])) {
-    const gone = state.inbox.find((i) => i.id === itemDelete[2])!;
-    state.inbox = state.inbox.filter((i) => i !== gone);
-    state.trash.push(gone);
-    state.writes.push({ method, path, body: null });
-    return { status: 200, body: {} };
-  }
-  const itemRestore = /^\/api\/(tasks|documents|events|inbox-entries)\/([^/]+)\/restore$/.exec(
-    path,
-  );
-  if (itemRestore && method === 'POST' && state.trash.some((i) => i.id === itemRestore[2])) {
-    const back = state.trash.find((i) => i.id === itemRestore[2])!;
-    state.trash = state.trash.filter((i) => i !== back);
-    state.inbox.unshift(back);
-    state.writes.push({ method, path, body });
-    return { status: 200, body: back };
-  }
-  if (/^\/api\/spaces\/[^/]+\/archive$/.test(path) && method === 'GET') return page(state.archive);
-  if (/^\/api\/spaces\/[^/]+\/trash$/.test(path) && method === 'GET') return page(state.trash);
-  if (/^\/api\/spaces\/[^/]+\/resources$/.test(path) && method === 'GET')
-    return page(state.resources);
-  if (/^\/api\/spaces\/[^/]+\/folders$/.test(path) && method === 'GET')
-    return {
-      status: 200,
-      body: {
-        folders: state.resources
-          .filter((e) => e.entry === 'folder')
-          .map((f) => ({ id: f.id, parentId: null, title: f.title, position: f.position })),
-      },
-    };
-  if (/^\/api\/spaces\/[^/]+\/members$/.test(path))
-    return {
-      status: 200,
-      body: {
-        members: url.searchParams.get('former') === 'true' ? state.formerMembers : state.members,
-      },
-    };
-  if (path === '/api/projects' && method === 'POST') {
-    const b = body as {
-      spaceId: string;
-      title: string;
-      description?: string;
-      deadline?: string | null;
-    };
-    const p = {
-      ...e2eProject(state.projects.length + 1, b.title, b.spaceId),
-      description: b.description ?? '',
-      deadline: b.deadline ?? null,
-      position: `b${state.projects.length + 1}`,
-    };
-    state.projects.push(p);
-    state.writes.push({ method, path, body });
-    return { status: 201, body: p };
-  }
-  const move = /^\/api\/(projects|areas)\/([^/]+)\/move$/.exec(path);
-  if (move && method === 'POST') {
-    const all = move[1] === 'projects' ? state.projects : state.areas;
-    const p = all.find((x) => x.id === move[2]);
-    const b = body as { position?: string; column?: number };
-    if (p) {
-      if (b.column !== undefined) p.column = b.column;
-      if (b.position !== undefined) p.position = b.position;
-      else {
-        // a new column without a position appends to it
-        const last = all
-          .filter((x) => x !== p && x.column === p.column)
-          .map((x) => String(x.position))
-          .sort()
-          .pop();
-        p.position = `${last ?? 'a'}V`;
-      }
-    }
-    state.writes.push({ method, path, body });
-    return { status: 200, body: p };
-  }
-  const fullTask = (t: Record<string, unknown>) => ({
-    ...base(String(t.id), FAMILY),
-    version: t.version,
-    home: t.home ?? 'tasks',
-    folderId: null,
-    title: t.title,
-    description: t.description ?? '',
-    status: t.status,
-    done: t.status === 'done',
-    completedAt: null,
-    completedBy: null,
-    dueDate: t.dueDate ?? null,
-    assigneeId: null,
-    priority: 0,
-    position: 'a0',
-    repeatRule: t.repeatRule ?? null,
-    repeatStart: t.repeatStart ?? null,
-    repeatMode: t.repeatMode ?? 'by_schedule',
-    completionsCount: ((t.completionLog ?? []) as unknown[]).length,
-    lastCompletedAt:
-      ((t.completionLog ?? []) as { completedAt?: string }[])[0]?.completedAt ?? null,
-  });
-  const linkEntry = (l: ApiState['links'][number], other: 'project' | 'task') => {
-    if (other === 'project') {
-      const p = state.projects.find((x) => x.id === l.projectId)!;
-      return {
-        linkId: l.id,
-        position: 'a0',
-        id: p.id,
-        title: p.title,
-        type: 'project',
-        status: 'active',
-        archived: false,
-      };
-    }
-    const t = state.tasks.find((x) => x.id === l.taskId)!;
-    return {
-      linkId: l.id,
-      position: 'a0',
-      id: t.id,
-      title: t.title,
-      type: 'task',
-      status: t.status,
-      version: t.version,
-    };
-  };
-  if (path === '/api/tasks' && method === 'POST') {
-    const b = body as { title: string; dueDate?: string; linkTo?: { type: string; id: string }[] };
-    const t = { ...e2eTask(state.tasks.length + 100, b.title), dueDate: b.dueDate ?? null };
-    state.tasks.unshift(t);
-    for (const o of b.linkTo ?? [])
-      state.links.push({
-        id: `00000000-0000-4000-8000-${String(9000 + state.links.length + 1).padStart(12, '0')}`,
-        projectId: o.id,
-        taskId: t.id,
+
+    // SSE live stream
+    if (path === '/api/events') {
+      return route.fulfill({
+        status: 200,
+        headers: { ...cors, 'Content-Type': 'text/event-stream' },
+        body: ': connected\n\n',
       });
-    state.writes.push({ method, path, body });
-    return { status: 201, body: fullTask(t) };
-  }
-  const taskLinks = /^\/api\/tasks\/([^/]+)\/links$/.exec(path);
-  if (taskLinks && method === 'GET')
-    return {
-      status: 200,
-      body: {
-        home: { type: 'inbox', folderPath: [] },
-        projects: state.links
-          .filter((l) => l.taskId === taskLinks[1])
-          .map((l) => linkEntry(l, 'project')),
-        areas: [],
-      },
-    };
-  const projectGet = /^\/api\/projects\/([^/]+)$/.exec(path);
-  if (projectGet && method === 'GET') {
-    const p = state.projects.find((x) => x.id === projectGet[1]);
-    return p ? { status: 200, body: p } : { status: 404, body: { error: 'not_found' } };
-  }
-  const areaGet = /^\/api\/areas\/([^/]+)$/.exec(path);
-  if (areaGet && method === 'GET') {
-    const a = state.areas.find((x) => x.id === areaGet[1]);
-    return a ? { status: 200, body: a } : { status: 404, body: { error: 'not_found' } };
-  }
-  // an area's linked tasks reuse `links` (owner id in `projectId`)
-  const areaLinks = /^\/api\/areas\/([^/]+)\/links$/.exec(path);
-  if (areaLinks && method === 'GET')
-    return {
-      status: 200,
-      body: {
-        projects: [],
-        items: state.links
-          .filter((l) => l.projectId === areaLinks[1])
-          .map((l) => linkEntry(l, 'task')),
-        hiddenArchivedCount: 0,
-      },
-    };
-  const projectLinks = /^\/api\/projects\/([^/]+)\/links$/.exec(path);
-  if (projectLinks && method === 'GET')
-    return {
-      status: 200,
-      body: {
-        areas: [],
-        items: [
-          ...state.links
-            .filter((l) => l.projectId === projectLinks[1])
-            .map((l) => linkEntry(l, 'task')),
-          ...state.docLinks
-            .filter((l) => l.projectId === projectLinks[1])
-            .map((l) => {
-              const d = state.documents.find((x) => x.id === l.docId)!;
-              return { linkId: l.id, position: 'b0', id: d.id, title: d.title, type: 'document' };
-            }),
-        ],
-        hiddenArchivedCount: 0,
-      },
-    };
-  if (path === '/api/links' && method === 'POST') {
-    const b = body as { from: { id: string }; to: { id: string } };
-    const l = {
-      id: `00000000-0000-4000-8000-${String(9000 + state.links.length + 1).padStart(12, '0')}`,
-      projectId: b.from.id,
-      taskId: b.to.id,
-    };
-    state.links.push(l);
-    state.writes.push({ method, path, body });
-    return {
-      status: 201,
-      body: {
-        id: '00000000-0000-4000-8000-00000000a001',
-        spaceId: FAMILY,
-        from: { type: 'project', id: l.projectId },
-        to: { type: 'task', id: l.taskId },
-        position: 'a0',
-      },
-    };
-  }
-  const task = /^\/api\/tasks\/([^/]+)$/.exec(path);
-  if (task && method === 'GET') {
-    const t = state.tasks.find((x) => x.id === task[1]);
-    return t ? { status: 200, body: fullTask(t) } : { status: 404, body: { error: 'not_found' } };
-  }
-  if (task && method === 'PATCH') {
-    const t = state.tasks.find((x) => x.id === task[1]);
-    if (!t) return { status: 404, body: { error: 'not_found' } };
-    const fields = { ...(body as Record<string, unknown>) };
-    delete fields.baseVersion;
-    delete fields.today;
-    Object.assign(t, fields);
-    t.done = t.status === 'done';
-    t.version = Number(t.version) + 1;
-    state.writes.push({ method, path, body });
-    return { status: 200, body: fullTask(t) };
-  }
-  // routines (a daily rule only): complete logs a completion and moves the due date one day; only the
-  // latest completion is undone, and only while the task is at the version it produced
-  const toLogEntry = (
-    t: Record<string, unknown>,
-    c: Record<string, unknown>,
-    overrides: Record<string, unknown> = {},
-  ) => {
-    const at = String(c.completedAt);
-    return {
-      id: c.id,
-      spaceId: t.spaceId ?? FAMILY,
-      taskId: t.id,
-      kind: 'completion',
-      userId: c.completedBy ?? '00000000-0000-4000-8000-0000000000aa',
-      occurredAt: at,
-      source: null,
-      startedAt: null,
-      endedAt: null,
-      durationSeconds: null,
-      eventId: null,
-      completionId: null,
-      fromStatus: null,
-      toStatus: null,
-      dueDate: c.dueDate ?? null,
-      nextDueDate: c.nextDueDate ?? null,
-      taskVersion: c.taskVersion ?? null,
-      voidedAt: null,
-      voidedBy: null,
-      note: '',
-      createdAt: at,
-      updatedAt: at,
-      ...overrides,
-    };
-  };
-  const completed = /^\/api\/tasks\/([^/]+)\/complete$/.exec(path);
-  if (completed && method === 'POST') {
-    const t = state.tasks.find((x) => x.id === completed[1]);
-    if (!t) return { status: 404, body: { error: 'not_found' } };
-    state.writes.push({ method, path, body });
-    t.version = Number(t.version) + 1;
-    const nowIso = new Date(state.now ?? Date.now()).toISOString();
-    const log = (t.completionLog ?? []) as Record<string, unknown>[];
-    if (!t.repeatRule) {
-      t.status = 'done';
-      t.done = true;
-      const completion = {
-        id: `00000000-0000-4000-8000-${String(8000 + log.length + 1).padStart(12, '0')}`,
-        completedAt: nowIso,
-        completedBy: '00000000-0000-4000-8000-0000000000aa',
-        dueDate: t.dueDate ?? null,
-        nextDueDate: null,
-        taskVersion: t.version,
-      };
-      return { status: 200, body: { task: fullTask(t), entry: toLogEntry(t, completion) } };
     }
-    const due =
-      (t.dueDate as string | null) ??
-      (body as { completedOn?: string } | undefined)?.completedOn ??
-      nowIso.slice(0, 10);
-    const nextDueDate =
-      body && typeof body === 'object' && 'nextDueDate' in body
-        ? ((body as { nextDueDate: string | null }).nextDueDate ?? null)
-        : addDaysIso(due, 1);
-    const completion = {
-      id: `00000000-0000-4000-8000-${String(8000 + log.length + 1).padStart(12, '0')}`,
-      completedAt: nowIso,
-      completedBy: '00000000-0000-4000-8000-0000000000aa',
-      dueDate: t.dueDate ?? null,
-      nextDueDate,
-      durationSeconds: 0,
-      timeLogCount: 0,
-      taskVersion: t.version,
-    };
-    t.completionLog = [completion, ...log];
-    t.dueDate = completion.nextDueDate;
-    return { status: 200, body: { task: fullTask(t), entry: toLogEntry(t, completion) } };
-  }
-  const taskLogList = /^\/api\/tasks\/([^/]+)\/log$/.exec(path);
-  if (taskLogList && method === 'GET') {
-    const t = state.tasks.find((x) => x.id === taskLogList[1]);
-    if (!t) return { status: 404, body: { error: 'not_found' } };
-    const limit = Number(url.searchParams.get('limit') ?? 100);
-    const log = (t.completionLog ?? []) as Record<string, unknown>[];
-    return {
-      status: 200,
-      body: {
-        entries: log.slice(0, limit).map((c) => toLogEntry(t, c)),
-        nextCursor: null,
-        stats: {
-          completions: log.length,
-          lastCompletedAt: (log[0]?.completedAt as string | undefined) ?? null,
-          totalSeconds: 0,
-          unlinkedSeconds: 0,
-        },
-      },
-    };
-  }
-  const completionList = /^\/api\/tasks\/([^/]+)\/completions$/.exec(path);
-  if (completionList && method === 'GET') {
-    const t = state.tasks.find((x) => x.id === completionList[1]);
-    if (!t) return { status: 404, body: { error: 'not_found' } };
-    const limit = Number(url.searchParams.get('limit') ?? 100);
-    const log = (t.completionLog ?? []) as Record<string, unknown>[];
-    return {
-      status: 200,
-      body: {
-        items: log.slice(0, limit).map((c) => ({ durationSeconds: 0, timeLogCount: 0, ...c })),
-        nextCursor: null,
-      },
-    };
-  }
-  const undoLog = /^\/api\/task-log\/([^/]+)\/undo$/.exec(path);
-  if (undoLog && method === 'POST') {
-    let t: Record<string, unknown> | undefined;
-    let c: Record<string, unknown> | undefined;
-    for (const task of state.tasks) {
-      const log = (task.completionLog ?? []) as Record<string, unknown>[];
-      const found = log.find((x) => x.id === undoLog[1]);
-      if (found) {
-        t = task;
-        c = found;
-        break;
+
+    // User profile
+    if (path === '/api/me' && method === 'GET') {
+      return json(route, 200, me);
+    }
+    if (path === '/api/me' && method === 'PATCH') {
+      const body = req.postDataJSON() as Record<string, unknown>;
+      patches.push(body);
+      if (typeof body.displayName === 'string') me.displayName = body.displayName;
+      if (body.preferences && typeof body.preferences === 'object') {
+        me.preferences = {
+          ...me.preferences,
+          ...(body.preferences as Partial<typeof me.preferences>),
+        };
+      }
+      return json(route, 200, me);
+    }
+    if (path === '/api/me' && method === 'DELETE') {
+      return route.fulfill({ status: 204, headers: cors });
+    }
+
+    // Spaces
+    if (path === '/api/spaces' && method === 'GET') {
+      return json(route, 200, { spaces });
+    }
+    if (path === '/api/spaces' && method === 'POST') {
+      const body = req.postDataJSON() as { name: string };
+      const created: MockSpace = {
+        id: nextUuid(),
+        name: body.name,
+        isPersonal: false,
+        role: 'owner',
+        version: 1,
+        memberCount: 1,
+      };
+      spaces.push(created);
+      return json(route, 201, {
+        id: created.id,
+        name: created.name,
+        isPersonal: created.isPersonal,
+        role: created.role,
+        version: created.version,
+      });
+    }
+    if (path === '/api/spaces/deleted' && method === 'GET') {
+      return json(route, 200, { spaces: [] });
+    }
+
+    // Space members & invites
+    let m = path.match(/^\/api\/spaces\/([^/]+)\/members$/);
+    if (m && method === 'GET') {
+      if (url.searchParams.get('former') === 'true') {
+        return json(route, 200, { members: [] });
+      }
+      return json(route, 200, {
+        members: [
+          {
+            userId: USER_ID,
+            name: me.displayName,
+            email: me.email,
+            avatarUrl: me.avatarUrl,
+            role: 'owner',
+          },
+        ],
+      });
+    }
+    m = path.match(/^\/api\/spaces\/([^/]+)\/invites$/);
+    if (m && method === 'GET') {
+      return json(route, 200, { items: [], invites: [] });
+    }
+
+    // Space entities: list & create
+    m = path.match(/^\/api\/spaces\/([^/]+)\/entities$/);
+    if (m && method === 'GET') {
+      const spaceId = m[1]!;
+      const paraRole = url.searchParams.get('paraRole');
+      const parentId = url.searchParams.get('parentId');
+      const isTask = url.searchParams.get('isTask');
+      const hasEvent = url.searchParams.get('hasEvent');
+      const includeArchived = url.searchParams.get('includeArchived') === 'true';
+      let items = entities.filter(
+        (e) =>
+          e.spaceId === spaceId &&
+          e.deletedAt === null &&
+          (includeArchived || e.archivedAt === null),
+      );
+      if (paraRole) items = items.filter((e) => e.paraRole === paraRole);
+      if (parentId === 'root') items = items.filter((e) => e.parentId === null);
+      else if (parentId) items = items.filter((e) => e.parentId === parentId);
+      if (isTask === 'true') items = items.filter((e) => e.isTask);
+      if (isTask === 'false') items = items.filter((e) => !e.isTask);
+      if (hasEvent === 'true') items = items.filter((e) => e.event !== null);
+      return json(route, 200, { items, nextCursor: null });
+    }
+    if (m && method === 'POST') {
+      const spaceId = m[1]!;
+      const body = req.postDataJSON() as Record<string, unknown>;
+      const isTask = Boolean(body.isTask);
+      const paraRole = (body.paraRole as MockEntity['paraRole']) ?? 'inbox';
+      const created = makeEntity({
+        spaceId,
+        title: String(body.title ?? 'Untitled'),
+        description: typeof body.description === 'string' ? body.description : '',
+        parentId: (body.parentId as string | null) ?? null,
+        paraRole,
+        isTask,
+        hasDoc: Boolean(body.hasDoc),
+      });
+      entities.push(created);
+      if (isTask) {
+        const defaultStatus =
+          taskStatuses.find((s) => s.spaceId === spaceId && s.isDefault) ?? taskStatuses[0]!;
+        taskInstances.push({
+          id: nextUuid(),
+          spaceId,
+          entityId: created.id,
+          statusId: defaultStatus.id,
+          status: defaultStatus,
+          occurrenceIndex: 0,
+          dueDate: null,
+          completedAt: null,
+          completedBy: null,
+          assignees: [],
+          version: 1,
+          createdAt: NOW,
+          updatedAt: NOW,
+        });
+      }
+      activity.unshift({
+        id: nextUuid(),
+        spaceId,
+        entityType: 'registry',
+        entityId: created.id,
+        version: 1,
+        op: 'create',
+        source: 'user',
+        changedFields: ['title'],
+        actorId: USER_ID,
+        createdAt: NOW,
+        restoredFrom: null,
+        undidVersion: null,
+        title: created.title,
+        paraRole: created.paraRole,
+      });
+      return json(route, 201, created);
+    }
+
+    // Single entity: GET / PATCH
+    m = path.match(/^\/api\/entities\/([^/]+)$/);
+    if (m && method === 'GET') {
+      const ent = entities.find((e) => e.id === m![1]);
+      if (!ent) return json(route, 404, { error: 'not_found' });
+      return json(route, 200, ent);
+    }
+    if (m && method === 'PATCH') {
+      const ent = entities.find((e) => e.id === m![1]);
+      if (!ent) return json(route, 404, { error: 'not_found' });
+      const body = req.postDataJSON() as Record<string, unknown>;
+      if (typeof body.title === 'string') ent.title = body.title;
+      if (typeof body.description === 'string') ent.description = body.description;
+      if (typeof body.paraRole === 'string') ent.paraRole = body.paraRole as MockEntity['paraRole'];
+      if (typeof body.isTask === 'boolean') {
+        ent.isTask = body.isTask;
+        if (ent.isTask && !ent.task) {
+          ent.task = {
+            defaultAssigneeIds: [],
+            repeatRule: null,
+            repeatStart: null,
+            repeatMode: 'by_schedule',
+          };
+        }
+      }
+      if (body.project && typeof body.project === 'object') {
+        ent.project = {
+          projectStatus: ent.project?.projectStatus ?? 'active',
+          deadline: ent.project?.deadline ?? null,
+          ...(body.project as Partial<NonNullable<MockEntity['project']>>),
+        };
+      }
+      ent.version += 1;
+      ent.updatedAt = NOW;
+      return json(route, 200, ent);
+    }
+
+    // Entity actions: move, archive, unarchive, delete, restore, delete-forever
+    m = path.match(
+      /^\/api\/entities\/([^/]+)\/(move|archive|unarchive|delete|restore|delete-forever)$/,
+    );
+    if (m) {
+      const ent = entities.find((e) => e.id === m![1]);
+      if (!ent) return json(route, 404, { error: 'not_found' });
+      const action = m[2]!;
+      if (action === 'move' && method === 'POST') {
+        const body = req.postDataJSON() as {
+          parentId?: string | null;
+          paraRole?: MockEntity['paraRole'];
+        };
+        if (body.parentId !== undefined) ent.parentId = body.parentId;
+        if (body.paraRole !== undefined) ent.paraRole = body.paraRole;
+        ent.version += 1;
+        return json(route, 200, ent);
+      }
+      if (action === 'archive' && method === 'POST') {
+        ent.archivedAt = NOW;
+        ent.archivedBy = USER_ID;
+        ent.version += 1;
+        return json(route, 200, ent);
+      }
+      if (action === 'unarchive' && method === 'POST') {
+        ent.archivedAt = null;
+        ent.archivedBy = null;
+        ent.version += 1;
+        return json(route, 200, ent);
+      }
+      if (action === 'delete' && method === 'POST') {
+        ent.deletedAt = NOW;
+        ent.deletedBy = USER_ID;
+        ent.version += 1;
+        return json(route, 200, ent);
+      }
+      if (action === 'restore' && method === 'POST') {
+        ent.deletedAt = null;
+        ent.deletedBy = null;
+        ent.version += 1;
+        return json(route, 200, ent);
+      }
+      if (action === 'delete-forever' && method === 'DELETE') {
+        const idx = entities.indexOf(ent);
+        if (idx >= 0) entities.splice(idx, 1);
+        return route.fulfill({ status: 204, headers: cors });
       }
     }
-    if (!t || !c) return { status: 404, body: { error: 'not_found' } };
-    const log = (t.completionLog ?? []) as Record<string, unknown>[];
-    state.writes.push({ method, path, body });
-    const baseVersion = (body as { baseVersion?: number } | undefined)?.baseVersion;
-    if (
-      log[0] !== c ||
-      c.taskVersion !== t.version ||
-      (baseVersion !== undefined && baseVersion !== t.version)
-    )
-      return {
-        status: 409,
-        body: { error: 'conflict', current: fullTask(t), conflictingFields: ['version'] },
+
+    // Entity revisions
+    m = path.match(/^\/api\/entities\/([^/]+)\/revisions$/);
+    if (m && method === 'GET') {
+      return json(route, 200, { items: [], nextCursor: null });
+    }
+
+    // Calendars CRUD
+    m = path.match(/^\/api\/spaces\/([^/]+)\/calendars$/);
+    if (m && method === 'GET') {
+      const spaceId = m[1]!;
+      return json(route, 200, {
+        calendars: calendars.filter((c) => c.spaceId === spaceId && c.deletedAt === null),
+      });
+    }
+    if (m && method === 'POST') {
+      const spaceId = m[1]!;
+      const body = req.postDataJSON() as {
+        name: string;
+        color?: string;
+        timezone?: string;
+        isDefault?: boolean;
       };
-    t.completionLog = log.slice(1);
-    t.dueDate = c.dueDate;
-    t.version = Number(t.version) + 1;
-    const nowIso = new Date(state.now ?? Date.now()).toISOString();
-    return {
-      status: 200,
-      body: {
-        task: fullTask(t),
-        entry: toLogEntry(t, c, {
-          voidedAt: nowIso,
-          voidedBy: '00000000-0000-4000-8000-0000000000aa',
-          updatedAt: nowIso,
-        }),
-      },
-    };
-  }
-  const taskRead = (t: Record<string, unknown>) => fullTask(t);
-  const docs = documentRoute(state, method, path, body);
-  if (docs) return docs;
-  if (/^\/api\/spaces\/[^/]+\/agenda$/.test(path) && method === 'GET') {
-    const nowIso = new Date(state.now ?? Date.now()).toISOString();
-    const today = nowIso.slice(0, 10);
-    const tomorrow = addDaysIso(today, 1);
-    const agendaTask = (t: Record<string, unknown>) => ({
-      kind: 'task',
-      id: t.id,
-      title: t.title,
-      status: t.status,
-      done: t.status === 'done',
-      dueDate: t.dueDate ?? null,
-      completedAt: t.completedAt ?? null,
-      completedBy: t.completedBy ?? null,
-      isRoutine: Boolean(t.repeatRule),
-      assignee: null,
-      version: t.version,
-      home: t.home ?? 'tasks',
-      links: t.agendaLinks ?? [],
-    });
-    // the filters the e2e checks on the rows (types, showDone, showPast); assignees and links are
-    // checked on the request
-    const q = url.searchParams;
-    const types = (q.get('types') ?? 'tasks,events,deadlines').split(',');
-    const day = (d: string) => [
-      ...occurrences(state, d, addDaysIso(d, 1))
-        .map((o) => ({
-          ...o,
-          kind: 'event',
-          id: o.eventId,
-          ended: String(o.endsAt) <= nowIso && d === today,
+      const created: MockCalendar = {
+        id: nextUuid(),
+        spaceId,
+        name: body.name,
+        color: body.color ?? 'blue',
+        timezone: body.timezone ?? 'UTC',
+        isDefault: body.isDefault ?? false,
+        position: `a${calendars.length}`,
+        createdAt: NOW,
+        createdBy: USER_ID,
+        updatedAt: NOW,
+        updatedBy: USER_ID,
+        deletedAt: null,
+        deletedBy: null,
+        isVisible: true,
+        colorOverride: null,
+      };
+      calendars.push(created);
+      return json(route, 201, created);
+    }
+    m = path.match(/^\/api\/calendars\/([^/]+)$/);
+    if (m && method === 'PATCH') {
+      const cal = calendars.find((c) => c.id === m![1]);
+      if (!cal) return json(route, 404, { error: 'not_found' });
+      const body = req.postDataJSON() as Partial<MockCalendar>;
+      if (body.name !== undefined) cal.name = body.name;
+      if (body.color !== undefined) cal.color = body.color;
+      if (body.isDefault !== undefined) cal.isDefault = body.isDefault;
+      return json(route, 200, cal);
+    }
+    if (m && method === 'DELETE') {
+      const idx = calendars.findIndex((c) => c.id === m![1]);
+      if (idx >= 0) calendars.splice(idx, 1);
+      return route.fulfill({ status: 204, headers: cors });
+    }
+    m = path.match(/^\/api\/calendars\/([^/]+)\/settings$/);
+    if (m && method === 'PATCH') {
+      const cal = calendars.find((c) => c.id === m![1]);
+      if (!cal) return json(route, 404, { error: 'not_found' });
+      const body = req.postDataJSON() as { isVisible?: boolean; colorOverride?: string | null };
+      if (body.isVisible !== undefined) cal.isVisible = body.isVisible;
+      if (body.colorOverride !== undefined) cal.colorOverride = body.colorOverride;
+      return json(route, 200, {
+        calendarId: cal.id,
+        userId: USER_ID,
+        isVisible: cal.isVisible ?? true,
+        colorOverride: cal.colorOverride ?? null,
+        updatedAt: NOW,
+      });
+    }
+
+    // Calendar view (`GET /api/spaces/:spaceId/calendar`)
+    m = path.match(/^\/api\/spaces\/([^/]+)\/calendar$/);
+    if (m && method === 'GET') {
+      const spaceId = m[1]!;
+      const occurrences = entities
+        .filter((e) => e.spaceId === spaceId && e.deletedAt === null && e.event !== null)
+        .map((e) => ({
+          entityId: e.id,
+          calendarId: e.event!.calendarId,
+          key: e.event!.startAt ?? NOW,
+          title: e.title,
+          startsAt: e.event!.startAt ?? NOW,
+          endsAt: e.event!.endAt ?? '2026-06-15T11:00:00.000Z',
+          allDay: e.event!.allDay,
+          startDate: e.event!.startDate ?? undefined,
+          endDate: e.event!.endDate ?? undefined,
+          timezone: e.event!.timezone ?? 'UTC',
+          recurring: Boolean(e.event!.rrule),
+          modified: false,
+          location: e.event!.location,
+          paraRole: e.paraRole,
+        }));
+      const tasks = taskInstances
+        .filter((ti) => ti.spaceId === spaceId && ti.dueDate !== null)
+        .map((ti) => {
+          const ent = entities.find((e) => e.id === ti.entityId);
+          return {
+            ...ti,
+            status: statusById(ti.statusId),
+            title: ent?.title ?? 'Task',
+            paraRole: ent?.paraRole ?? 'inbox',
+          };
+        });
+      const projects = entities
+        .filter(
+          (e) =>
+            e.spaceId === spaceId &&
+            e.deletedAt === null &&
+            e.paraRole === 'project' &&
+            e.project?.deadline,
+        )
+        .map((e) => ({
+          entityId: e.id,
+          title: e.title,
+          deadline: e.project!.deadline!,
+          projectStatus: e.project!.projectStatus,
+        }));
+      return json(route, 200, { occurrences, tasks, projects });
+    }
+
+    // Agenda (`GET /api/spaces/:spaceId/agenda`)
+    m = path.match(/^\/api\/spaces\/([^/]+)\/agenda$/);
+    if (m && method === 'GET') {
+      const spaceId = m[1]!;
+      const todayItems: unknown[] = [];
+      const tomorrowItems: unknown[] = [];
+      const overdueItems: unknown[] = [];
+
+      for (const ti of taskInstances.filter((t) => t.spaceId === spaceId)) {
+        const ent = entities.find((e) => e.id === ti.entityId && e.deletedAt === null);
+        if (!ent) continue;
+        const st = statusById(ti.statusId) ?? taskStatuses[0]!;
+        const item = {
+          kind: 'task' as const,
+          entityId: ent.id,
+          instanceId: ti.id,
+          title: ent.title,
+          status: st,
+          dueDate: ti.dueDate,
+          completedAt: ti.completedAt,
+          completedBy: ti.completedBy,
+          isRoutine: Boolean(ent.task?.repeatRule),
+          assignees: [],
+          version: ti.version,
+          paraRole: ent.paraRole,
+          links: [],
+        };
+        if (ti.dueDate && ti.dueDate < TODAY && st.category !== 'done') overdueItems.push(item);
+        else if (ti.dueDate === TODAY) todayItems.push(item);
+        else if (ti.dueDate === TOMORROW) tomorrowItems.push(item);
+      }
+
+      for (const ent of entities.filter(
+        (e) => e.spaceId === spaceId && e.deletedAt === null && e.event !== null,
+      )) {
+        todayItems.push({
+          kind: 'event' as const,
+          entityId: ent.id,
+          calendarId: ent.event!.calendarId,
+          key: ent.event!.startAt ?? NOW,
+          title: ent.title,
+          startsAt: ent.event!.startAt ?? NOW,
+          endsAt: ent.event!.endAt ?? '2026-06-15T11:00:00.000Z',
+          allDay: ent.event!.allDay,
+          timezone: ent.event!.timezone ?? 'UTC',
+          recurring: Boolean(ent.event!.rrule),
+          modified: false,
+          location: ent.event!.location,
           dayIndex: 1,
           dayCount: 1,
-          home: 'calendar',
+          paraRole: ent.paraRole,
           links: [],
-        }))
-        .filter(() => types.includes('events'))
-        .filter((e) => q.get('showPast') !== 'false' || !e.ended),
-      ...state.projects
-        .filter((p) => types.includes('deadlines') && p.deadline === d)
-        .map((p) => ({
-          kind: 'project_deadline',
-          id: p.id,
-          title: p.title,
-          deadline: p.deadline,
-          status: p.status ?? 'active',
-          links: [],
-        })),
-      ...state.tasks
-        .filter((t) => types.includes('tasks') && t.dueDate === d)
-        .filter((t) => q.get('showDone') !== 'false' || t.status !== 'done')
-        .map(agendaTask),
-      ...state.tasks
-        .filter(() => types.includes('tasks') && q.get('showDone') !== 'false')
-        .flatMap((t) =>
-          ((t.completionLog ?? []) as Record<string, unknown>[])
-            .filter((c) => String(c.completedAt).slice(0, 10) === d)
-            .map((c) => ({
-              kind: 'routine_completion',
-              id: c.id,
-              taskId: t.id,
-              title: t.title,
-              done: true,
-              isRoutine: true,
-              completedAt: c.completedAt,
-              completedBy: c.completedBy,
-              dueDate: c.dueDate,
-              home: t.home ?? 'tasks',
-              links: [],
-            })),
-        ),
-    ];
-    // Now: timed occurrences of today in progress at the mock's clock
-    const todayRows = day(today);
-    const nowRows = todayRows.filter(
-      (r) =>
-        r.kind === 'event' &&
-        !(r as { allDay?: boolean }).allDay &&
-        String((r as { startsAt?: string }).startsAt) <= nowIso &&
-        String((r as { endsAt?: string }).endsAt) > nowIso,
-    );
-    return {
-      status: 200,
-      body: {
-        now: nowRows,
-        overdue: [],
-        overdueTotal: 0,
-        today: todayRows,
-        tomorrow: url.searchParams.get('showTomorrow') === 'false' ? [] : day(tomorrow),
+        });
+      }
+
+      return json(route, 200, {
+        todayDate: TODAY,
+        tomorrowDate: TOMORROW,
+        overdue: overdueItems,
+        overdueTotal: overdueItems.length,
+        today: todayItems,
+        tomorrow: tomorrowItems,
         truncated: { today: false, tomorrow: false },
-      },
-    };
-  }
-  if (/^\/api\/spaces\/[^/]+\/calendar$/.test(path) && method === 'GET') {
-    const from = url.searchParams.get('from') ?? '';
-    const to = url.searchParams.get('to') ?? '';
-    return {
-      status: 200,
-      body: {
-        events: occurrences(state, from, to),
-        tasks: state.tasks
-          .filter((t) => typeof t.dueDate === 'string' && t.dueDate >= from && t.dueDate < to)
-          .map(taskRead),
-        projects: [],
-      },
-    };
-  }
-  if (path === '/api/events' && method === 'POST') {
-    const b = body as {
-      title: string;
-      startLocal: string;
-      endLocal: string;
-      allDay?: boolean;
-      startDate?: string;
-      endDate?: string;
-    };
-    const e =
-      b.allDay && b.startDate && b.endDate
-        ? e2eAllDayEvent(state.events.length + 100, b.title, b.startDate, b.endDate)
-        : e2eEvent(state.events.length + 100, b.title, b.startLocal, b.endLocal);
-    state.events.push(e);
-    state.writes.push({ method, path, body });
-    return { status: 201, body: fullEvent(e) };
-  }
-  const eventLinks = /^\/api\/events\/([^/]+)\/links$/.exec(path);
-  if (eventLinks && method === 'GET')
-    return {
-      status: 200,
-      body: { home: { type: 'inbox', folderPath: [] }, projects: [], areas: [] },
-    };
-  const occurrence = /^\/api\/events\/([^/]+)\/occurrences\/([^/]+)$/.exec(path);
-  if (occurrence && method === 'PATCH') {
-    const e = state.events.find((x) => x.id === occurrence[1]);
-    if (!e) return { status: 404, body: { error: 'not_found' } };
-    const b = body as { scope: string; startLocal?: string; endLocal?: string };
-    const key = decodeURIComponent(occurrence[2]!);
-    if (b.scope === 'this' && b.startLocal && b.endLocal)
-      e.exceptions[key] = { fields: { startLocal: b.startLocal, endLocal: b.endLocal } };
-    e.version += 1;
-    state.writes.push({ method, path, body });
-    return { status: 200, body: { event: fullEvent(e) } };
-  }
-  const event = /^\/api\/events\/([^/]+)$/.exec(path);
-  if (event && method === 'GET') {
-    const e = state.events.find((x) => x.id === event[1]);
-    return e ? { status: 200, body: fullEvent(e) } : { status: 404, body: { error: 'not_found' } };
-  }
-  if (event && method === 'PATCH') {
-    const e = state.events.find((x) => x.id === event[1]);
-    if (!e) return { status: 404, body: { error: 'not_found' } };
-    const fields = { ...(body as Record<string, unknown>) };
-    delete fields.baseVersion;
-    Object.assign(e, fields);
-    e.version += 1;
-    state.writes.push({ method, path, body });
-    return { status: 200, body: fullEvent(e) };
-  }
-  return null;
-}
-
-/** Sends a message on the open mocked live stream(s) of the page. */
-export async function pushStream(page: Page, message: unknown): Promise<void> {
-  await page.evaluate((m) => {
-    (window as unknown as { __pushStream: (m: unknown) => void }).__pushStream(m);
-  }, message);
-}
-
-/** How many times the page opened the live stream. */
-export async function streamConnects(page: Page): Promise<number> {
-  return page.evaluate(() => (window as unknown as { __streamConnects: number }).__streamConnects);
-}
-
-/** A document's metadata as the API returns it. */
-export function e2eDocument(n: number, title: string, spaceId = FAMILY) {
-  return {
-    ...base(`00000000-0000-4000-8000-${String(5000 + n).padStart(12, '0')}`, spaceId),
-    home: 'resources',
-    folderId: null,
-    title,
-    description: '',
-    position: `a${n}`,
-  };
-}
-
-/** Document routes (editor step); null when not handled. */
-function documentRoute(
-  state: ApiState,
-  method: string,
-  path: string,
-  body: unknown,
-): { status: number; body: unknown } | null {
-  const notFound = { status: 404, body: { error: 'not_found' } };
-  if (path === '/api/documents' && method === 'POST') {
-    const b = body as { spaceId: string; title: string; linkTo?: { type: string; id: string }[] };
-    const d = e2eDocument(state.documents.length + 1, b.title, b.spaceId);
-    state.documents.push(d);
-    for (const o of b.linkTo ?? [])
-      state.docLinks.push({
-        id: `00000000-0000-4000-8000-${String(9500 + state.docLinks.length + 1).padStart(12, '0')}`,
-        projectId: o.id,
-        docId: d.id,
       });
-    state.writes.push({ method, path, body });
-    return { status: 201, body: d };
-  }
-  const m = /^\/api\/documents\/([^/]+)(\/.*)?$/.exec(path);
-  if (!m) return null;
-  const d = state.documents.find((x) => x.id === m[1]);
-  if (!d) return notFound;
-  const rest = m[2] ?? '';
-  if (rest === '' && method === 'GET') return { status: 200, body: d };
-  if (rest === '' && method === 'PATCH') {
-    const fields = { ...(body as Record<string, unknown>) };
-    delete fields.baseVersion;
-    Object.assign(d, fields);
-    d.version = Number(d.version) + 1;
-    state.writes.push({ method, path, body });
-    return { status: 200, body: d };
-  }
-  if (rest === '/links' && method === 'GET')
-    return {
-      status: 200,
-      body: {
-        home: { type: 'resources', folderPath: [] },
-        projects: state.docLinks
-          .filter((l) => l.docId === d.id)
-          .map((l) => {
-            const p = state.projects.find((x) => x.id === l.projectId)!;
-            return {
-              linkId: l.id,
-              position: 'a0',
-              id: p.id,
-              title: p.title,
-              type: 'project',
-              status: 'active',
-              archived: false,
-            };
-          }),
-        areas: [],
-      },
-    };
-  const revs = state.relay?.revisions.get(String(d.id)) ?? [];
-  if (rest === '/revisions' && method === 'GET')
-    return {
-      status: 200,
-      body: {
-        items: [...revs].reverse().map((r) => ({
-          version: r.version,
-          authorIds: ['00000000-0000-4000-8000-0000000000aa'],
-          changedFields: ['content'],
-          createdAt: r.createdAt,
-          kind: r.restore ? 'restore' : 'checkpoint',
-          entityKind: 'document',
-          ...(r.manual ? { manual: true } : {}),
-        })),
+    }
+
+    // Task statuses
+    m = path.match(/^\/api\/spaces\/([^/]+)\/task-statuses$/);
+    if (m && method === 'GET') {
+      const spaceId = m[1]!;
+      return json(route, 200, {
+        statuses: taskStatuses.filter((s) => s.spaceId === spaceId),
+      });
+    }
+    if (m && method === 'POST') {
+      const spaceId = m[1]!;
+      const body = req.postDataJSON() as {
+        name: string;
+        category: MockTaskStatus['category'];
+        color?: string;
+        isDefault?: boolean;
+      };
+      const created: MockTaskStatus = {
+        id: nextUuid(),
+        spaceId,
+        name: body.name,
+        category: body.category,
+        color: body.color ?? 'slate',
+        position: `a${taskStatuses.length}`,
+        isDefault: body.isDefault ?? false,
+        createdAt: NOW,
+      };
+      taskStatuses.push(created);
+      return json(route, 201, created);
+    }
+    m = path.match(/^\/api\/task-statuses\/([^/]+)$/);
+    if (m && method === 'PATCH') {
+      const st = taskStatuses.find((s) => s.id === m![1]);
+      if (!st) return json(route, 404, { error: 'not_found' });
+      const body = req.postDataJSON() as Partial<MockTaskStatus>;
+      if (body.name !== undefined) st.name = body.name;
+      if (body.category !== undefined) st.category = body.category;
+      if (body.color !== undefined) st.color = body.color;
+      if (body.isDefault !== undefined) st.isDefault = body.isDefault;
+      return json(route, 200, st);
+    }
+    if (m && method === 'DELETE') {
+      const idx = taskStatuses.findIndex((s) => s.id === m![1]);
+      if (idx >= 0) taskStatuses.splice(idx, 1);
+      return route.fulfill({ status: 204, headers: cors });
+    }
+
+    // Task instances
+    m = path.match(/^\/api\/spaces\/([^/]+)\/task-instances$/);
+    if (m && method === 'GET') {
+      const spaceId = m[1]!;
+      const includeDone = url.searchParams.get('includeDone') === 'true';
+      const items = taskInstances
+        .filter((ti) => {
+          if (ti.spaceId !== spaceId) return false;
+          const st = statusById(ti.statusId);
+          if (!includeDone && (st?.category === 'done' || st?.category === 'skipped')) return false;
+          return true;
+        })
+        .map((ti) => ({ ...ti, status: statusById(ti.statusId) }));
+      return json(route, 200, { items, nextCursor: null });
+    }
+    m = path.match(/^\/api\/entities\/([^/]+)\/instances$/);
+    if (m && method === 'GET') {
+      const entityId = m[1]!;
+      const items = taskInstances
+        .filter((ti) => ti.entityId === entityId)
+        .map((ti) => ({ ...ti, status: statusById(ti.statusId) }));
+      return json(route, 200, { items, nextCursor: null });
+    }
+    m = path.match(/^\/api\/task-instances\/([^/]+)$/);
+    if (m && method === 'PATCH') {
+      const ti = taskInstances.find((t) => t.id === m![1]);
+      if (!ti) return json(route, 404, { error: 'not_found' });
+      const body = req.postDataJSON() as {
+        statusId?: string;
+        dueDate?: string | null;
+        assignees?: string[];
+      };
+      if (body.statusId !== undefined) ti.statusId = body.statusId;
+      if (body.dueDate !== undefined) ti.dueDate = body.dueDate;
+      if (body.assignees !== undefined) ti.assignees = body.assignees;
+      ti.version += 1;
+      ti.updatedAt = NOW;
+      return json(route, 200, { ...ti, status: statusById(ti.statusId) });
+    }
+    m = path.match(/^\/api\/task-instances\/([^/]+)\/(complete|undo)$/);
+    if (m && method === 'POST') {
+      const ti = taskInstances.find((t) => t.id === m![1]);
+      if (!ti) return json(route, 404, { error: 'not_found' });
+      const action = m[2]!;
+      const prevStatusId = ti.statusId;
+      if (action === 'complete') {
+        const done =
+          taskStatuses.find((s) => s.spaceId === ti.spaceId && s.category === 'done') ??
+          taskStatuses[0]!;
+        ti.statusId = done.id;
+        ti.completedAt = NOW;
+        ti.completedBy = USER_ID;
+      } else {
+        const open =
+          taskStatuses.find((s) => s.spaceId === ti.spaceId && s.category === 'open') ??
+          taskStatuses[0]!;
+        ti.statusId = open.id;
+        ti.completedAt = null;
+        ti.completedBy = null;
+      }
+      ti.version += 1;
+      ti.updatedAt = NOW;
+      executionLogs.unshift({
+        id: nextUuid(),
+        spaceId: ti.spaceId,
+        entityId: ti.entityId,
+        instanceId: ti.id,
+        fromStatusId: prevStatusId,
+        toStatusId: ti.statusId,
+        changedBy: USER_ID,
+        changedAt: NOW,
+        note: null,
+      });
+      return json(route, 200, { ...ti, status: statusById(ti.statusId) });
+    }
+
+    // Task execution logs & time logs
+    m = path.match(/^\/api\/spaces\/([^/]+)\/task-logs$/);
+    if (m && method === 'GET') {
+      const spaceId = m[1]!;
+      return json(route, 200, {
+        items: executionLogs.filter((l) => l.spaceId === spaceId),
         nextCursor: null,
-      },
-    };
-  const content = /^\/revisions\/(\d+)\/content$/.exec(rest);
-  if (content && method === 'GET') {
-    const version = Number(content[1]);
-    return {
-      status: 200,
-      body: { version, content: state.relay?.contentAt(String(d.id), version) ?? [] },
-    };
-  }
-  return null;
-}
+      });
+    }
+    m = path.match(/^\/api\/entities\/([^/]+)\/execution-logs$/);
+    if (m && method === 'GET') {
+      return json(route, 200, {
+        items: executionLogs.filter((l) => l.entityId === m![1]),
+        nextCursor: null,
+      });
+    }
+    m = path.match(/^\/api\/entities\/([^/]+)\/time-logs$/);
+    if (m && method === 'GET') {
+      return json(route, 200, {
+        items: timeLogs.filter((l) => l.entityId === m![1]),
+        nextCursor: null,
+      });
+    }
+    if (m && method === 'POST') {
+      const entityId = m[1]!;
+      const ent = entities.find((e) => e.id === entityId);
+      const body = req.postDataJSON() as {
+        startedAt: string;
+        endedAt: string;
+        note?: string | null;
+      };
+      const durationSeconds = Math.max(
+        0,
+        Math.round((Date.parse(body.endedAt) - Date.parse(body.startedAt)) / 1000),
+      );
+      const created: MockTimeLog = {
+        id: nextUuid(),
+        spaceId: ent?.spaceId ?? PERSONAL,
+        entityId,
+        instanceId: null,
+        eventEntityId: null,
+        userId: USER_ID,
+        startedAt: body.startedAt,
+        endedAt: body.endedAt,
+        durationSeconds,
+        note: body.note ?? null,
+        createdAt: NOW,
+      };
+      timeLogs.push(created);
+      return json(route, 201, created);
+    }
 
-/** An area as the API returns it. */
-export function e2eArea(n: number, title: string, spaceId = FAMILY) {
-  return {
-    ...base(`00000000-0000-4000-8000-${String(2000 + n).padStart(12, '0')}`, spaceId),
-    title,
-    description: '',
-    position: `a${n}`,
-    column: 0,
-    activityAt: TS,
-  };
-}
+    // Links
+    m = path.match(/^\/api\/entities\/([^/]+)\/links$/);
+    if (m && method === 'GET') {
+      const id = m[1]!;
+      return json(route, 200, {
+        links: links.filter((l) => l.sourceId === id || l.targetId === id),
+      });
+    }
+    if (path === '/api/links' && method === 'POST') {
+      const body = req.postDataJSON() as { sourceId: string; targetId: string };
+      const ent = entities.find((e) => e.id === body.sourceId);
+      const created: MockLink = {
+        id: nextUuid(),
+        spaceId: ent?.spaceId ?? PERSONAL,
+        sourceId: body.sourceId,
+        targetId: body.targetId,
+        position: `a${links.length}`,
+        createdBy: USER_ID,
+        createdAt: NOW,
+      };
+      links.push(created);
+      return json(route, 201, created);
+    }
+    m = path.match(/^\/api\/links\/([^/]+)$/);
+    if (m && method === 'DELETE') {
+      const idx = links.findIndex((l) => l.id === m![1]);
+      if (idx >= 0) links.splice(idx, 1);
+      return route.fulfill({ status: 204, headers: cors });
+    }
 
-/** Realistic Inbox items of a space (sample names only): two tasks, a document and an event. */
-export function e2eInbox(spaceId = FAMILY): Record<string, unknown>[] {
-  const id = (n: number) => `00000000-0000-4000-8000-${String(7000 + n).padStart(12, '0')}`;
-  const item = { home: 'inbox', folderId: null, position: 'a0', links: [] };
-  const task = (n: number, title: string, dueDate: string | null) => ({
-    ...base(id(n), spaceId),
-    ...item,
-    type: 'task',
-    title,
-    description: '',
-    status: 'todo',
-    done: false,
-    completedAt: null,
-    completedBy: null,
-    dueDate,
-    assigneeId: null,
-    priority: 0,
-    repeatRule: null,
-    repeatStart: null,
-    repeatMode: 'by_schedule',
-    completionsCount: 0,
-    lastCompletedAt: null,
+    // Search
+    if (path === '/api/search' && method === 'GET') {
+      const q = (url.searchParams.get('q') ?? '').toLowerCase();
+      const spaceId = url.searchParams.get('spaceId');
+      const items = entities
+        .filter((e) => {
+          if (e.deletedAt !== null) return false;
+          if (spaceId && e.spaceId !== spaceId) return false;
+          return (
+            e.title.toLowerCase().includes(q) ||
+            e.description.toLowerCase().includes(q) ||
+            (e.contentText ?? '').toLowerCase().includes(q)
+          );
+        })
+        .map((e) => ({
+          id: e.id,
+          spaceId: e.spaceId,
+          parentId: e.parentId,
+          paraRole: e.paraRole,
+          title: e.title,
+          snippet: e.description || e.contentText || null,
+          isTask: e.isTask,
+          hasEvent: e.event !== null,
+          hasDoc: e.hasDoc,
+          archivedAt: e.archivedAt,
+          updatedAt: e.updatedAt,
+        }));
+      return json(route, 200, { items, nextCursor: null });
+    }
+
+    // Activity
+    m = path.match(/^\/api\/spaces\/([^/]+)\/activity$/);
+    if (m && method === 'GET') {
+      const spaceId = m[1]!;
+      return json(route, 200, {
+        items: activity.filter((a) => a.spaceId === spaceId),
+        nextCursor: null,
+      });
+    }
+
+    // Archive
+    m = path.match(/^\/api\/spaces\/([^/]+)\/archive$/);
+    if (m && method === 'GET') {
+      const spaceId = m[1]!;
+      return json(route, 200, {
+        items: entities.filter(
+          (e) => e.spaceId === spaceId && e.deletedAt === null && e.archivedAt !== null,
+        ),
+        nextCursor: null,
+      });
+    }
+
+    // Trash
+    m = path.match(/^\/api\/spaces\/([^/]+)\/trash$/);
+    if (m && method === 'GET') {
+      const spaceId = m[1]!;
+      return json(route, 200, {
+        items: entities.filter((e) => e.spaceId === spaceId && e.deletedAt !== null),
+        nextCursor: null,
+      });
+    }
+    m = path.match(/^\/api\/spaces\/([^/]+)\/trash\/empty$/);
+    if (m && method === 'POST') {
+      const spaceId = m[1]!;
+      let deletedCount = 0;
+      for (let i = entities.length - 1; i >= 0; i -= 1) {
+        if (entities[i]!.spaceId === spaceId && entities[i]!.deletedAt !== null) {
+          entities.splice(i, 1);
+          deletedCount += 1;
+        }
+      }
+      return json(route, 200, { deletedCount });
+    }
+
+    // Resolve items
+    if (path === '/api/items/resolve' && method === 'POST') {
+      const body = req.postDataJSON() as { ids: string[] };
+      const items: Record<string, unknown> = {};
+      for (const id of body.ids) {
+        const ent = entities.find((e) => e.id === id);
+        if (ent) {
+          items[id] = {
+            id: ent.id,
+            spaceId: ent.spaceId,
+            paraRole: ent.paraRole,
+            title: ent.title,
+            isTask: ent.isTask,
+            hasEvent: ent.event !== null,
+            archivedAt: ent.archivedAt,
+            deletedAt: ent.deletedAt,
+          };
+        }
+      }
+      return json(route, 200, { items });
+    }
+
+    return json(route, 404, { error: 'not_found' });
   });
-  return [
-    task(1, 'Renew bike insurance', null),
-    {
-      ...base(id(2), spaceId),
-      ...item,
-      type: 'document',
-      title: 'Ideas for the kitchen shelves',
-      description: '',
-    },
-    {
-      ...base(id(3), spaceId),
-      ...item,
-      type: 'event',
-      title: 'Dentist — Maya',
-      description: '',
-      allDay: false,
-      startLocal: '2027-01-08T15:30',
-      endLocal: '2027-01-08T16:00',
-      startDate: null,
-      endDate: null,
-      timezone: 'UTC',
-      rrule: null,
-      exceptions: {},
-      startsAt: '2027-01-08T15:30:00.000Z',
-      endsAt: '2027-01-08T16:00:00.000Z',
-      recurrenceEndsAt: '2027-01-08T16:00:00.000Z',
-      location: null,
-    },
-    task(4, 'Ask landlord about the radiator', '2026-12-22'),
-  ];
+
+  return {
+    spaces,
+    patches,
+    entities,
+    calendars,
+    taskStatuses,
+    taskInstances,
+    executionLogs,
+    timeLogs,
+    links,
+    activity,
+  };
 }

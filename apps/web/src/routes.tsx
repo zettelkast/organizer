@@ -1,5 +1,4 @@
 import { ApiError } from '@organizer/shared';
-import { Search } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import {
   Navigate,
@@ -26,23 +25,27 @@ import { pickHomeSpace, readLastSpaceId, saveLastSpaceId } from './lib/last-spac
 import { setAppStatus, useAppStatus, watchOnline } from './lib/status.ts';
 import { setToastNavigator } from './lib/toast.ts';
 import { useLiveState, useLiveUpdates } from './live/live.ts';
-import { navEntries, type NavEntry } from './nav.ts';
+import { ActivityPage } from './pages/ActivityPage.tsx';
+import { AgendaPage } from './pages/AgendaPage.tsx';
+import { ArchivePage } from './pages/ArchivePage.tsx';
+import { AreasPage } from './pages/AreasPage.tsx';
+import { CalendarPage } from './pages/CalendarPage.tsx';
 import { CallbackPage } from './pages/CallbackPage.tsx';
 import { DeletedSpacesPage } from './pages/DeletedSpacesPage.tsx';
 import { EntityPage } from './pages/EntityPage.tsx';
+import { InboxPage } from './pages/InboxPage.tsx';
 import { InvitePage, InviteSignInPrompt } from './pages/InvitePage.tsx';
 import { LegalPage } from './pages/LegalPage.tsx';
 import { NotFoundPage } from './pages/NotFoundPage.tsx';
-import { PlaceholderPage } from './pages/PlaceholderPage.tsx';
+import { ProjectsPage } from './pages/ProjectsPage.tsx';
+import { ResourcesPage } from './pages/ResourcesPage.tsx';
+import { SearchPage } from './pages/SearchPage.tsx';
 import { SettingsIndex, SettingsPage } from './pages/SettingsPage.tsx';
 import { SignInPage } from './pages/SignInPage.tsx';
-
-const searchPlaceholderEntry: NavEntry = {
-  path: 'search',
-  title: 'Search',
-  icon: Search,
-  empty: 'Search results will appear here.',
-};
+import { SpaceSettingsPage } from './pages/SpaceSettingsPage.tsx';
+import { TaskLogsPage } from './pages/TaskLogsPage.tsx';
+import { TasksPage } from './pages/TasksPage.tsx';
+import { TrashPage } from './pages/TrashPage.tsx';
 
 /** The live stream told us we lost access to this space (removed, or the space was trashed). */
 function SpaceAccessLost() {
@@ -274,11 +277,20 @@ export const routes: RouteObject[] = withErrorBoundaries([
             path: '/s/:spaceId',
             children: [
               { index: true, element: <Navigate to="inbox" replace /> },
-              ...navEntries.map((entry) => ({
-                path: entry.path,
-                element: <PlaceholderPage entry={entry} />,
-              })),
-              { path: 'search', element: <PlaceholderPage entry={searchPlaceholderEntry} /> },
+              { path: 'inbox', element: <InboxPage /> },
+              { path: 'projects', element: <ProjectsPage /> },
+              { path: 'areas', element: <AreasPage /> },
+              { path: 'resources', element: <ResourcesPage /> },
+              { path: 'resources/:entityId', element: <ResourcesPage /> },
+              { path: 'tasks', element: <TasksPage /> },
+              { path: 'task-logs', element: <TaskLogsPage /> },
+              { path: 'agenda', element: <AgendaPage /> },
+              { path: 'calendar', element: <CalendarPage /> },
+              { path: 'search', element: <SearchPage /> },
+              { path: 'activity', element: <ActivityPage /> },
+              { path: 'archive', element: <ArchivePage /> },
+              { path: 'trash', element: <TrashPage /> },
+              { path: 'settings', element: <SpaceSettingsPage /> },
               { path: 'e/:entityId', element: <EntityPage /> },
             ],
           },

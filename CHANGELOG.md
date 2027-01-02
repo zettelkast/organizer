@@ -1,5 +1,44 @@
 # Changelog
 
+## 2027-01-02 · Stage 4 — Rebuild All Full Screens in `apps/web` & Update Tests / E2E
+
+Not committed yet.
+
+**Changes**
+
+- **Work / PARA Screens (`apps/web/src/pages/`):**
+  - Built `InboxPage` (quick-capture with Task/Event toggles and prefixes, newest-arrival-first `EntityRow` list, per-row Link/Move/Archive/Delete actions, multi-select batch mode with bottom bar and single 5 s Undo toast).
+  - Built `ProjectsPage` and `AreasPage` (two-column `EntityCard` grids with Active/Completed/All filter for Projects, manual column/position reorder controls, open task counts, deadlines, `+ New Project` / `+ New Area`).
+  - Built `ResourcesPage` (hierarchical `TreeNav` and `Breadcrumbs` supporting `/s/:spaceId/resources` and `/s/:spaceId/resources/:entityId`, reparenting with `cycle` / `folder_too_deep` error toasts, `+ New Resource`, linked items).
+  - Built `TasksPage` (active `task_instances` joined with `registry` entities, `task_statuses`, and assignees; `FilterBar` with Status category, Assignee, Overdue/Today, sort, and group; inline `StatusSelect`, `AvatarStack`, due date, quick-add row, quick-complete with routine `ask` date picker and Undo).
+  - Built `TaskLogsPage` (`SegmentedControl` tabs for `task_execution_logs` and `task_time_logs`, filterable by entity, date range, and user, with totals and `TimeLogWidget`).
+- **Calendar Screens (`apps/web/src/pages/`):**
+  - Built `AgendaPage` (`NOW` card for currently running timed events, `Overdue`, `Today`, and `Tomorrow` sections, active calendar visibility, toggleable Tasks layer, multi-assignee People filter, PARA Scope filter, quick-complete with Undo).
+  - Built `CalendarPage` (`?view=week|month|day&date=YYYY-MM-DD`, `SegmentedControl`, `DatePicker`, Today/Prev/Next, `CalendarGrid` / `MonthGrid` with `EventBlock` colored by `cal-*` tokens, All-day band + Tasks layer toggle, drag-to-move/resize/create, and recurring event scope modal).
+- **Utility & Settings Screens (`apps/web/src/pages/`):**
+  - Built `SearchPage` (full-text search over `registry` with trait, `para_role`, Archive, and All spaces filters, match highlights, pagination).
+  - Built `ActivityPage` (unified feed of `revisions`, `link_log`, and `task_execution_logs` with filters and Undo).
+  - Built `ArchivePage` (grouped archived entities with Unarchive + 5 s Undo toast and read-only `EntityView` sheet preview) and `TrashPage` (trashed entities & calendars with retention info, Restore, and owner-only Delete forever / Empty trash confirmations).
+  - Built `SpaceSettingsPage` (space name, Calendars CRUD/color/default, Task Statuses CRUD/color/reorder/default grouped by category with last-in-category and in-use handling, members & roles, former members, invites, Leave / Delete space).
+- **Routing, Unit Tests & Playwright E2E (`apps/web/src/routes.tsx`, `apps/web/e2e/`):**
+  - Wired all 13 screens in `routes.tsx` (zero `PlaceholderPage` stubs remaining); every entity row/card opens `EntityView` in `mode="sheet"` via `?entity=<id>` with expand to `/s/:spaceId/e/:entityId`, viewer read-only enforcement, and zero raw hex colors.
+  - Added 13 page unit test files (`*.test.tsx`, 35 new tests) and updated `routes.test.tsx`.
+  - Rebuilt `apps/web/e2e/mock.ts` for the unified API and replaced outdated pre-redesign specs with unified Stage 4 e2e specs (`inbox.spec.ts`, `para.spec.ts`, `tasks.spec.ts`, `agenda-calendar.spec.ts`, `space-screens.spec.ts`) alongside `auth.spec.ts`, `offline-session.spec.ts`, `session-again.spec.ts`, and `shell.spec.ts`.
+
+**Verified**
+
+- `./node_modules/.bin/prettier --check .` — exit 0 (`All matched files use Prettier code style!`)
+- `./node_modules/.bin/eslint .` — exit 0 (`0 errors, 8 warnings`)
+- `cd apps/web && ./node_modules/.bin/tsc -p tsconfig.json --noEmit && ./node_modules/.bin/tsc -p tsconfig.node.json --noEmit` — exit 0
+- `cd apps/web && ./node_modules/.bin/vitest run` — exit 0 (`Test Files 53 passed (53)`, `Tests 351 passed (351)`, wall time `25.38s`)
+- `cd apps/web && ./node_modules/.bin/vite build` — exit 0 (`✓ built in 1.46s`)
+- `cd apps/web && ./node_modules/.bin/storybook build && ./node_modules/.bin/vitest run --config vitest.storybook.config.ts` — exit 0 (`Test Files 18 passed (18)`, `Tests 72 passed (72)`, wall time `10.25s`)
+- `cd apps/web && PATH="$PWD/node_modules/.bin:$PATH" playwright test` — exit 0 (`44 passed (22.0s)`)
+
+**Open**
+
+- None.
+
 ## 2027-01-02 · Stage 3 — Design System (`@organizer/tokens`), Visual Primitives, API/Live Layer, AppShell, and Unified `EntityView`
 
 Not committed yet.

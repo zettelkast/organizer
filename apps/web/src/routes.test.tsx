@@ -101,6 +101,27 @@ describe('routes', () => {
       http.get(`${API}/api/spaces/${SPACE_ID}/calendars`, () =>
         HttpResponse.json({ calendars: [] }),
       ),
+      http.get(`${API}/api/spaces/${SPACE_ID}/task-statuses`, () =>
+        HttpResponse.json({ statuses: [] }),
+      ),
+      http.get(`${API}/api/spaces/${SPACE_ID}/task-instances`, () =>
+        HttpResponse.json({ items: [] }),
+      ),
+      http.get(`${API}/api/spaces/${SPACE_ID}/task-logs`, () =>
+        HttpResponse.json({ items: [], nextCursor: null }),
+      ),
+      http.get(`${API}/api/spaces/${SPACE_ID}/events`, () =>
+        HttpResponse.json({ occurrences: [] }),
+      ),
+      http.get(`${API}/api/spaces/${SPACE_ID}/activity`, () =>
+        HttpResponse.json({ items: [], nextCursor: null }),
+      ),
+      http.get(`${API}/api/spaces/${SPACE_ID}/trash`, () =>
+        HttpResponse.json({ entities: [], calendars: [] }),
+      ),
+      http.get(`${API}/api/spaces/${SPACE_ID}/members`, () => HttpResponse.json({ members: [] })),
+      http.get(`${API}/api/spaces/${SPACE_ID}/invites`, () => HttpResponse.json({ invites: [] })),
+      http.get(`${API}/api/search`, () => HttpResponse.json({ items: [], nextCursor: null })),
       http.get(`${API}/api/entities/${ENTITY_ID}`, () => HttpResponse.json(entity)),
       http.get(`${API}/api/entities/${ENTITY_ID}/links`, () => HttpResponse.json({ links: [] })),
       http.get(`${API}/api/spaces/${SPACE_ID}/entities`, () =>
@@ -114,20 +135,21 @@ describe('routes', () => {
     expect(await screen.findByRole('button', { name: 'Website redesign' })).toBeInTheDocument();
   });
 
-  it('renders PARA & Calendar placeholder routes under /s/:spaceId/', async () => {
+  it('renders all PARA, Calendar, and Utility routes under /s/:spaceId/', async () => {
     for (const [segment, heading] of [
       ['inbox', 'Inbox'],
       ['projects', 'Projects'],
       ['areas', 'Areas'],
       ['resources', 'Resources'],
       ['tasks', 'Tasks'],
-      ['task-logs', 'Task Logs'],
+      ['task-logs', /Task logs/i],
       ['agenda', 'Agenda'],
       ['calendar', 'Calendar'],
+      ['search', 'Search'],
       ['activity', 'Activity'],
       ['archive', 'Archive'],
       ['trash', 'Trash'],
-      ['settings', 'Space Settings'],
+      ['settings', /Space settings/i],
     ] as const) {
       const { unmount } = renderRoute(`/s/${SPACE_ID}/${segment}`);
       expect(await screen.findByRole('heading', { level: 1, name: heading })).toBeInTheDocument();
