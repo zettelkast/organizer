@@ -1,215 +1,173 @@
-import type { ApiClient, Task, TaskLogEntry } from '@organizer/shared';
-import { render, screen, waitFor } from '@testing-library/react';
+import type { RegistryEntity, TaskExecutionLog, TaskStatus, TaskTimeLog } from '@organizer/shared';
+import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { createMemoryRouter, RouterProvider } from 'react-router';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { http, HttpResponse } from 'msw';
+import { MemoryRouter, Route, Routes } from 'react-router';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { AppProviders } from '../App.tsx';
-import { setDateTimeFormat } from '../lib/dates.ts';
+import { clearToasts } from '../lib/toast.ts';
+import { API, server, testApi } from '../test/msw.ts';
 import { TaskLogsPage } from './TaskLogsPage.tsx';
 
-const SPACE_ID = '11111111-1111-4111-8111-111111111111';
-const TASK_ID = '22222222-2222-4222-8222-222222222222';
-const LOG_ID = '33333333-3333-4333-8333-333333333333';
-const EVENT_ID = '44444444-4444-4444-8444-444444444444';
-const USER_ID = '55555555-5555-4555-8555-555555555555';
+const SPACE_ID = '00000000-0000-4000-8000-000000000001';
+const USER_ID = '00000000-0000-4000-8000-0000000000aa';
+const E1 = '00000000-0000-4000-8000-000000000081';
+const I1 = '00000000-0000-4000-8000-000000000082';
+const S_OPEN = '00000000-0000-4000-8000-000000000071';
+const S_DONE = '00000000-0000-4000-8000-000000000072';
 
-const sampleTask: Task = {
-  id: TASK_ID,
+const STATUSES: TaskStatus[] = [
+  {
+    id: S_OPEN,
+    spaceId: SPACE_ID,
+    name: 'Open',
+    category: 'open',
+    color: 'cobalt',
+    position: 'a0',
+    isDefault: true,
+    createdAt: '2027-01-01T00:00:00.000Z',
+  },
+  {
+    id: S_DONE,
+    spaceId: SPACE_ID,
+    name: 'Done',
+    category: 'done',
+    color: 'sage',
+    position: 'a1',
+    isDefault: false,
+    createdAt: '2027-01-01T00:00:00.000Z',
+  },
+];
+
+const TASK_ENTITY: RegistryEntity = {
+  id: E1,
   spaceId: SPACE_ID,
-  title: 'Write Stage 8 UI',
+  parentId: null,
+  paraRole: 'inbox',
+  title: 'Write docs',
   description: '',
-  status: 'in_progress',
-  done: false,
-  completedAt: null,
-  completedBy: null,
-  dueDate: null,
-  assigneeId: null,
-  priority: 0,
   position: 'a0',
-  repeatRule: null,
-  repeatMode: 'by_schedule',
-  repeatStart: null,
-  completionsCount: 0,
-  lastCompletedAt: null,
-  home: 'tasks',
-  folderId: null,
+  column: 0,
+  homeChangedAt: '2027-01-01T00:00:00.000Z',
+  activityAt: '2027-01-01T00:00:00.000Z',
+  hasDoc: false,
+  contentText: null,
+  contentUpdatedAt: null,
+  isTask: true,
+  task: {
+    defaultAssigneeIds: [],
+    repeatRule: null,
+    repeatStart: null,
+    repeatMode: 'by_schedule',
+  },
+  event: null,
+  project: null,
   version: 1,
+  createdAt: '2027-01-01T00:00:00.000Z',
+  createdBy: USER_ID,
+  updatedAt: '2027-01-01T00:00:00.000Z',
+  updatedBy: USER_ID,
   archivedAt: null,
   archivedBy: null,
-  createdBy: USER_ID,
-  createdAt: '2027-01-01T08:00:00.000Z',
-  updatedBy: USER_ID,
-  updatedAt: '2027-01-01T08:00:00.000Z',
+  deletedAt: null,
+  deletedBy: null,
 };
 
-const sampleLog: TaskLogEntry = {
-  id: LOG_ID,
+const EXEC_LOG: TaskExecutionLog = {
+  id: '101',
   spaceId: SPACE_ID,
-  taskId: TASK_ID,
-  kind: 'time',
-  userId: USER_ID,
-  occurredAt: '2027-01-01T09:00:00.000Z',
-  source: 'event',
-  startedAt: '2027-01-01T09:00:00.000Z',
-  endedAt: '2027-01-01T10:30:00.000Z',
-  durationSeconds: 5400,
-  eventId: EVENT_ID,
-  completionId: null,
-  fromStatus: null,
-  toStatus: null,
-  dueDate: null,
-  nextDueDate: null,
-  taskVersion: null,
-  voidedAt: null,
-  voidedBy: null,
-  note: 'Implemented timer',
-  createdAt: '2027-01-01T10:30:00.000Z',
-  updatedAt: '2027-01-01T10:30:00.000Z',
+  entityId: E1,
+  instanceId: I1,
+  fromStatusId: S_OPEN,
+  toStatusId: S_DONE,
+  changedBy: USER_ID,
+  changedAt: '2027-01-02T10:30:00.000Z',
+  note: null,
 };
 
-function makeApi(entries: TaskLogEntry[]) {
-  const state = [...entries];
-  const request = vi.fn(async (method: string, path: string, opts?: { body?: unknown }) => {
-    if (method === 'GET' && path === '/api/spaces') {
-      return { spaces: [{ id: SPACE_ID, name: 'Personal', role: 'owner', kind: 'personal' }] };
-    }
-    if (method === 'GET' && path === `/api/tasks/${TASK_ID}`) {
-      return sampleTask;
-    }
-    if (method === 'GET' && path === `/api/tasks/${TASK_ID}/log`) {
-      const totalSeconds = state
-        .filter((e) => e.kind === 'time')
-        .reduce((sum, l) => sum + (l.durationSeconds ?? 0), 0);
-      const unlinkedSeconds = state
-        .filter((e) => e.kind === 'time' && e.completionId === null)
-        .reduce((sum, l) => sum + (l.durationSeconds ?? 0), 0);
-      const completions = state.filter(
-        (e) => e.kind === 'completion' && e.voidedAt === null,
-      ).length;
-      return {
-        entries: [...state],
-        nextCursor: null,
-        stats: {
-          completions,
-          lastCompletedAt: null,
-          totalSeconds,
-          unlinkedSeconds,
-        },
-      };
-    }
-    if (method === 'POST' && path === `/api/tasks/${TASK_ID}/log/time`) {
-      const body = opts?.body as {
-        startedAt: string;
-        endedAt: string;
-        note?: string;
-      };
-      const dur = Math.max(
-        1,
-        Math.round((Date.parse(body.endedAt) - Date.parse(body.startedAt)) / 1000),
-      );
-      const created: TaskLogEntry = {
-        ...sampleLog,
-        id: '66666666-6666-4666-8666-666666666666',
-        source: 'manual',
-        occurredAt: body.startedAt,
-        startedAt: body.startedAt,
-        endedAt: body.endedAt,
-        durationSeconds: dur,
-        eventId: null,
-        note: body.note ?? '',
-      };
-      state.unshift(created);
-      return { entry: created };
-    }
-    if (method === 'DELETE' && path.startsWith('/api/task-log/')) {
-      const id = path.split('/').pop();
-      const idx = state.findIndex((l) => l.id === id);
-      if (idx >= 0) state.splice(idx, 1);
-      return undefined;
-    }
-    throw new Error(`Unexpected request: ${method} ${path}`);
-  });
-  return {
-    request,
-    getSpaces: vi.fn(async () => [
-      { id: SPACE_ID, name: 'Personal', role: 'owner', isPersonal: true },
-    ]),
-  } as unknown as ApiClient;
+const TIME_LOG: TaskTimeLog = {
+  id: '00000000-0000-4000-8000-000000000091',
+  spaceId: SPACE_ID,
+  entityId: E1,
+  instanceId: I1,
+  eventEntityId: null,
+  userId: USER_ID,
+  startedAt: '2027-01-02T09:00:00.000Z',
+  endedAt: '2027-01-02T10:00:00.000Z',
+  durationSeconds: 3600,
+  note: 'Drafted section 1',
+  createdAt: '2027-01-02T10:00:00.000Z',
+};
+
+function setupSpace(role: 'owner' | 'viewer' = 'owner') {
+  server.use(
+    http.get(`${API}/api/spaces`, () =>
+      HttpResponse.json({
+        spaces: [
+          {
+            id: SPACE_ID,
+            name: 'Work',
+            isPersonal: false,
+            role,
+            memberCount: 2,
+            version: 1,
+          },
+        ],
+      }),
+    ),
+    http.get(`${API}/api/spaces/${SPACE_ID}/entities`, () =>
+      HttpResponse.json({ items: [TASK_ENTITY], nextCursor: null }),
+    ),
+    http.get(`${API}/api/spaces/${SPACE_ID}/task-statuses`, () =>
+      HttpResponse.json({ statuses: STATUSES }),
+    ),
+    http.get(`${API}/api/spaces/${SPACE_ID}/task-logs`, () =>
+      HttpResponse.json({ items: [EXEC_LOG], nextCursor: null }),
+    ),
+    http.get(`${API}/api/entities/${E1}/time-logs`, () =>
+      HttpResponse.json({ items: [TIME_LOG], nextCursor: null }),
+    ),
+  );
 }
 
-function renderPage(api: ApiClient) {
-  const router = createMemoryRouter(
-    [{ path: '/s/:spaceId/tasks/:taskId/logs', element: <TaskLogsPage /> }],
-    { initialEntries: [`/s/${SPACE_ID}/tasks/${TASK_ID}/logs`] },
-  );
+function renderTaskLogs() {
   return render(
-    <AppProviders api={api}>
-      <RouterProvider router={router} />
-    </AppProviders>,
+    <MemoryRouter initialEntries={[`/s/${SPACE_ID}/task-logs`]}>
+      <AppProviders api={testApi()}>
+        <Routes>
+          <Route path="/s/:spaceId/task-logs" element={<TaskLogsPage />} />
+          <Route path="/s/:spaceId/e/:entityId" element={<div data-testid="full-page" />} />
+        </Routes>
+      </AppProviders>
+    </MemoryRouter>,
   );
 }
 
 describe('TaskLogsPage', () => {
-  it('renders task title, total logged time, journal entries, and allows deleting a time entry', async () => {
+  beforeEach(() => {
+    clearToasts();
+  });
+
+  it('renders execution logs and switches to time logs tab with totals', async () => {
     const user = userEvent.setup();
-    const api = makeApi([sampleLog]);
-    renderPage(api);
+    setupSpace('owner');
 
-    expect(await screen.findByText(/Task journal · Write Stage 8 UI/)).toBeInTheDocument();
-    expect(screen.getAllByText('1h 30m').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('Implemented timer')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /Calendar event/ })).toHaveAttribute(
-      'href',
-      `/s/${SPACE_ID}/calendar/events/${EVENT_ID}`,
-    );
+    renderTaskLogs();
+    expect(await screen.findByRole('button', { name: 'Write docs' })).toBeInTheDocument();
+    expect(screen.getByText('Done')).toBeInTheDocument();
 
-    await user.click(await screen.findByRole('button', { name: 'Delete time entry' }));
-    await waitFor(() => {
-      expect(screen.getByText(/No journal entries recorded/)).toBeInTheDocument();
-    });
+    await user.click(screen.getByRole('radio', { name: 'Time logs' }));
+    expect((await screen.findAllByText('Total: 1h')).length).toBeGreaterThan(0);
+    expect(screen.getByText('Drafted section 1')).toBeInTheDocument();
   });
 
-  it('opens Add time dialog and creates a new time entry', async () => {
+  it('disables time log creation for viewers', async () => {
     const user = userEvent.setup();
-    const api = makeApi([]);
-    renderPage(api);
+    setupSpace('viewer');
 
-    expect(await screen.findByText(/No journal entries recorded/)).toBeInTheDocument();
-    await user.click(await screen.findByRole('button', { name: /Add time/ }));
-
-    expect(await screen.findByRole('dialog', { name: 'Log time' })).toBeInTheDocument();
-    await user.type(screen.getByLabelText(/Note/), 'Deep work session');
-    await user.click(screen.getByRole('button', { name: 'Save log' }));
-
-    expect(await screen.findByText('Deep work session')).toBeInTheDocument();
-  });
-
-  afterEach(() => {
-    setDateTimeFormat({ dateFormat: 'dmy', timeFormat: '24h' });
-  });
-
-  it('respects ISO + 24h, MDY + 12h, and DMY + 24h preferences', async () => {
-    const localLog: TaskLogEntry = {
-      ...sampleLog,
-      occurredAt: new Date(2027, 0, 1, 18, 32).toISOString(),
-      startedAt: new Date(2027, 0, 1, 18, 32).toISOString(),
-      endedAt: new Date(2027, 0, 1, 18, 33).toISOString(),
-      durationSeconds: 60,
-    };
-
-    setDateTimeFormat({ dateFormat: 'iso', timeFormat: '24h' });
-    const api = makeApi([localLog]);
-    const { unmount } = renderPage(api);
-    expect(await screen.findByText(/2027-01-01 · 18:32 – 18:33/)).toBeInTheDocument();
-    unmount();
-
-    setDateTimeFormat({ dateFormat: 'mdy', timeFormat: '12h' });
-    const { unmount: unmount2 } = renderPage(makeApi([localLog]));
-    expect(await screen.findByText(/Jan\s+1,\s+2027 · 6:32\s+PM – 6:33\s+PM/)).toBeInTheDocument();
-    unmount2();
-
-    setDateTimeFormat({ dateFormat: 'dmy', timeFormat: '24h' });
-    renderPage(makeApi([localLog]));
-    expect(await screen.findByText(/1\s+Jan\s+2027 · 18:32 – 18:33/)).toBeInTheDocument();
+    renderTaskLogs();
+    await user.click(await screen.findByRole('radio', { name: 'Time logs' }));
+    expect((await screen.findAllByText('Total: 1h')).length).toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: /Start timer/i })).toBeDisabled();
   });
 });

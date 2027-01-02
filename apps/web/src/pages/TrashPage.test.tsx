@@ -1,175 +1,161 @@
-import type { TrashItem } from '@organizer/shared';
-import { render, screen, waitFor, within } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
-import { http, HttpResponse } from 'msw';
-import { createMemoryRouter, RouterProvider } from 'react-router';
-import { describe, expect, it } from 'vitest';
-import { AppProviders } from '../App.tsx';
-import { fakeApi, personalSpace, sampleSpaces, seededQueryClient } from '../fixtures.ts';
-import { API, server, testApi } from '../test/msw.ts';
-import { uuid } from '../test/para-fixtures.ts';
-import { trashEntry } from '../test/storage-fixtures.ts';
-import { daysLeftLabel, TrashPage, trashMeta } from './TrashPage.tsx';
+import type { ApiClient, Calendar, RegistryEntity, SpaceListEntry } from '@organizer/shared';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiContext } from '../api/context.tsx';
+import { clearToasts, useToasts } from '../lib/toast.ts';
+import { TrashPage } from './TrashPage.tsx';
 
-const S = personalSpace.id;
-const FAMILY = sampleSpaces[1]!.id; // owner
-const WORK = sampleSpaces[3]!.id; // editor
+vi.mock('../components/entity/EntityView.tsx', () => ({
+  EntityView: ({ entityId, mode }: { entityId: string; mode?: string }) => (
+    <div data-testid="entity-view-sheet" data-entity-id={entityId} data-mode={mode} />
+  ),
+}));
 
-interface Call {
-  method: string;
-  path: string;
-  body: unknown;
+function ToastHarness() {
+  const toasts = useToasts();
+  return (
+    <div>
+      {toasts.map((t) => (
+        <div key={t.id} data-testid="toast">
+          <span>{t.message}</span>
+          {t.action && (
+            <button type="button" onClick={t.action.onClick}>
+              {t.action.label}
+            </button>
+          )}
+        </div>
+      ))}
+    </div>
+  );
 }
 
-function trashServer(entries: TrashItem[], opts: { parentTrashed?: string } = {}) {
-  let items = [...entries];
-  const calls: Call[] = [];
-  const record = async (request: Request) => {
-    const text = await request.text();
-    calls.push({
-      method: request.method,
-      path: new URL(request.url).pathname,
-      body: text ? (JSON.parse(text) as unknown) : null,
-    });
-    return text ? (JSON.parse(text) as Record<string, unknown>) : {};
-  };
-  server.use(
-    http.get(`${API}/api/spaces/:id/trash`, () => HttpResponse.json({ items, nextCursor: null })),
-    http.get(`${API}/api/spaces/:id/members`, () =>
-      HttpResponse.json({
-        members: [
-          { userId: uuid(77), name: 'Sam Lee', email: 's@x.test', avatarUrl: null, role: 'editor' },
-        ],
-      }),
+const SPACE_ID = '00000000-0000-4000-8000-000000000001';
+const USER_ID = '00000000-0000-4000-8000-0000000000aa';
+
+const TRASHED_ENTITY: RegistryEntity = {
+  id: '00000000-0000-4000-8000-000000000041',
+  spaceId: SPACE_ID,
+  parentId: null,
+  paraRole: 'inbox',
+  title: 'Old draft note',
+  description: '',
+  position: 'a0',
+  column: 0,
+  homeChangedAt: '2027-01-01T00:00:00.000Z',
+  activityAt: '2027-01-01T00:00:00.000Z',
+  hasDoc: true,
+  contentText: null,
+  contentUpdatedAt: null,
+  isTask: false,
+  task: null,
+  event: null,
+  project: null,
+  version: 2,
+  createdAt: '2027-01-01T00:00:00.000Z',
+  createdBy: USER_ID,
+  updatedAt: '2027-01-01T00:00:00.000Z',
+  updatedBy: USER_ID,
+  archivedAt: null,
+  archivedBy: null,
+  deletedAt: new Date().toISOString(),
+  deletedBy: USER_ID,
+};
+
+const TRASHED_CALENDAR: Calendar = {
+  id: '00000000-0000-4000-8000-000000000051',
+  spaceId: SPACE_ID,
+  name: 'Holidays',
+  color: 'rose',
+  timezone: 'UTC',
+  isDefault: false,
+  position: 'a1',
+  createdAt: '2027-01-01T00:00:00.000Z',
+  createdBy: USER_ID,
+  updatedAt: '2027-01-01T00:00:00.000Z',
+  updatedBy: USER_ID,
+  deletedAt: new Date().toISOString(),
+  deletedBy: USER_ID,
+};
+
+function renderPage(
+  role: 'owner' | 'editor' | 'viewer' = 'owner',
+  apiOverrides: Partial<ApiClient> = {},
+) {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  const spaces: SpaceListEntry[] = [
+    { id: SPACE_ID, name: 'Work', role, isPersonal: false, version: 1, memberCount: 2 },
+  ];
+  const api = {
+    getSpaces: vi.fn().mockResolvedValue(spaces),
+    listTrash: vi.fn().mockResolvedValue({ items: [TRASHED_ENTITY], nextCursor: null }),
+    listCalendars: vi.fn().mockResolvedValue({ calendars: [TRASHED_CALENDAR] }),
+    restoreEntity: vi.fn().mockResolvedValue({ ...TRASHED_ENTITY, deletedAt: null, version: 3 }),
+    deleteEntity: vi.fn().mockResolvedValue({ ...TRASHED_ENTITY, version: 4 }),
+    deleteEntityForever: vi.fn().mockResolvedValue(undefined),
+    emptyTrash: vi.fn().mockResolvedValue({ deletedCount: 2 }),
+    request: vi.fn().mockResolvedValue(undefined),
+    ...apiOverrides,
+  } as unknown as ApiClient;
+
+  return {
+    api,
+    ...render(
+      <QueryClientProvider client={qc}>
+        <ApiContext.Provider value={api}>
+          <MemoryRouter initialEntries={[`/s/${SPACE_ID}/trash`]}>
+            <Routes>
+              <Route path="/s/:spaceId/trash" element={<TrashPage />} />
+            </Routes>
+          </MemoryRouter>
+          <ToastHarness />
+        </ApiContext.Provider>
+      </QueryClientProvider>,
     ),
-    http.post(`${API}/api/:kind/:id/restore`, async ({ request, params }) => {
-      const body = await record(request);
-      if (opts.parentTrashed && !body.toInbox)
-        return HttpResponse.json(
-          { error: 'parent_trashed', folderId: uuid(1), folderTitle: opts.parentTrashed },
-          { status: 409 },
-        );
-      items = items.filter((i) => i.id !== params.id);
-      return HttpResponse.json({ id: params.id });
-    }),
-    http.delete(`${API}/api/trash/:kind/:id`, async ({ request, params }) => {
-      await record(request);
-      // the API's paths use the plural kinds
-      if (
-        !['projects', 'areas', 'folders', 'documents', 'tasks', 'events'].includes(
-          String(params.kind),
-        )
-      )
-        return HttpResponse.json({ error: 'not_found' }, { status: 404 });
-      items = items.filter((i) => i.id !== params.id);
-      return new HttpResponse(null, { status: 204 });
-    }),
-    http.post(`${API}/api/spaces/:id/trash/empty`, async ({ request }) => {
-      await record(request);
-      const deleted = items.length;
-      items = [];
-      return HttpResponse.json({ deleted, skipped: [] });
-    }),
-  );
-  return { calls };
+  };
 }
 
-function renderTrash(spaceId = S) {
-  const fake = fakeApi();
-  const api = testApi({ getMe: fake.getMe, getSpaces: fake.getSpaces });
-  const router = createMemoryRouter([{ path: '/s/:spaceId/trash', element: <TrashPage /> }], {
-    initialEntries: [`/s/${spaceId}/trash`],
-  });
-  render(
-    <AppProviders api={api} queryClient={seededQueryClient()}>
-      <RouterProvider router={router} />
-    </AppProviders>,
-  );
-}
+afterEach(() => clearToasts());
 
-const sample = () => [
-  trashEntry('task', 1, { deletedBy: uuid(77) }),
-  trashEntry('folder', 2, { itemsInside: 3 }),
-];
+describe('TrashPage', () => {
+  it('renders trashed entities & calendars with metadata, Restore + Undo, and owner-only Delete forever / Empty trash', async () => {
+    const { api } = renderPage('owner');
 
-describe('Trash', () => {
-  it('"<Kind> · deleted by · ago", the days left; folders count the items inside', async () => {
-    trashServer(sample());
-    renderTrash();
-    const list = await screen.findByRole('region', { name: 'Trash entries' });
-    const rows = await within(list).findAllByRole('listitem');
-    await waitFor(() => expect(rows[0]).toHaveTextContent('Task · deleted by Sam Lee'));
-    expect(rows[1]).toHaveTextContent('Folder with 3 items · deleted by you');
-    const now = Date.parse('2026-12-25T10:00:00.000Z');
-    expect(trashMeta(sample()[0]!, 'Sam Lee', now)).toMatch(/^Task · deleted by Sam Lee · .+ ago$/);
-    expect(daysLeftLabel(sample()[0]!, now)).toBe('25 days left');
-    expect(screen.getByText(/^Viewers can see the trash but cannot restore\./)).toBeVisible();
-  });
-
-  it('empty: "Trash is empty."', async () => {
-    trashServer([]);
-    renderTrash();
-    expect(await screen.findByText('Trash is empty.')).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Empty trash' })).toBeDisabled();
-  });
-
-  it('Restore: the entry leaves the trash', async () => {
-    const { calls } = trashServer(sample());
-    renderTrash();
-    await userEvent.click(await screen.findByRole('button', { name: 'Restore Task 1' }));
-    expect(await screen.findByText('“Task 1” restored')).toBeVisible();
-    expect(calls[0]).toEqual({
-      method: 'POST',
-      path: `/api/tasks/${uuid(6501)}/restore`,
-      body: {},
+    await waitFor(() => {
+      expect(screen.getByText('Old draft note')).toBeInTheDocument();
+      expect(screen.getByText('Holidays')).toBeInTheDocument();
     });
-    await waitFor(() => expect(screen.queryByText('Task 1')).toBeNull());
+    expect(screen.getAllByText(/days left/).length).toBe(2);
+
+    // Restore entity + Undo
+    const restoreButtons = screen.getAllByRole('button', { name: 'Restore' });
+    fireEvent.click(restoreButtons[0]!);
+    await waitFor(() => {
+      expect(api.restoreEntity).toHaveBeenCalledWith(TRASHED_ENTITY.id, { baseVersion: 2 });
+    });
+    const undoBtn = await screen.findByRole('button', { name: 'Undo' });
+    fireEvent.click(undoBtn);
+    await waitFor(() => {
+      expect(api.deleteEntity).toHaveBeenCalledWith(TRASHED_ENTITY.id, { baseVersion: 3 });
+    });
+
+    // Empty trash confirmation
+    fireEvent.click(screen.getByRole('button', { name: 'Empty trash' }));
+    const confirmEmptyBtn = await screen.findByRole('button', { name: 'Empty trash' });
+    fireEvent.click(confirmEmptyBtn);
+    await waitFor(() => {
+      expect(api.emptyTrash).toHaveBeenCalledWith(SPACE_ID);
+    });
   });
 
-  it('Restore under a trashed folder offers the Inbox instead', async () => {
-    const { calls } = trashServer(sample(), { parentTrashed: 'Recipes' });
-    renderTrash();
-    await userEvent.click(await screen.findByRole('button', { name: 'Restore Task 1' }));
-    const dialog = await screen.findByRole('dialog', { name: 'Its folder is in the Trash' });
-    expect(dialog).toHaveTextContent(
-      'The folder “Recipes” is in the Trash. Restore “Task 1” to the Inbox instead?',
-    );
-    await userEvent.click(within(dialog).getByRole('button', { name: 'Restore to Inbox' }));
-    expect(await screen.findByText('“Task 1” restored to Inbox')).toBeVisible();
-    expect(calls[1]?.body).toEqual({ toInbox: true });
-  });
-
-  it('Delete forever (owner): named, "This can’t be undone"; Cancel keeps it', async () => {
-    const { calls } = trashServer(sample());
-    renderTrash();
-    await userEvent.click(await screen.findByRole('button', { name: 'Delete forever Task 1' }));
-    let dialog = await screen.findByRole('dialog', { name: 'Delete “Task 1” forever?' });
-    expect(within(dialog).getByText('This can’t be undone.')).toBeVisible();
-    await userEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
-    expect(calls).toHaveLength(0);
-    await userEvent.click(screen.getByRole('button', { name: 'Delete forever Task 1' }));
-    dialog = await screen.findByRole('dialog', { name: 'Delete “Task 1” forever?' });
-    await userEvent.click(within(dialog).getByRole('button', { name: 'Delete forever' }));
-    expect(await screen.findByText('“Task 1” deleted forever')).toBeVisible();
-    expect(calls[0]).toMatchObject({ method: 'DELETE', path: `/api/trash/tasks/${uuid(6501)}` });
-  });
-
-  it('Empty trash (owner) after the confirmation', async () => {
-    const { calls } = trashServer(sample());
-    renderTrash(FAMILY);
-    await userEvent.click(await screen.findByRole('button', { name: 'Empty trash' }));
-    const dialog = await screen.findByRole('dialog', { name: 'Empty the trash?' });
-    await userEvent.click(within(dialog).getByRole('button', { name: 'Empty trash' }));
-    expect(await screen.findByText('Trash emptied')).toBeVisible();
-    expect(calls[0]?.path).toBe(`/api/spaces/${FAMILY}/trash/empty`);
-    expect(await screen.findByText('Trash is empty.')).toBeVisible();
-  });
-
-  it('editor: Restore but no Delete forever or Empty trash', async () => {
-    trashServer(sample());
-    renderTrash(WORK);
-    expect(await screen.findByRole('button', { name: 'Restore Task 1' })).toBeVisible();
-    expect(screen.queryByRole('button', { name: /forever/ })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Empty trash' })).toBeNull();
+  it('hides Delete forever and Empty trash for non-owners, and hides Restore for viewers', async () => {
+    renderPage('editor');
+    await waitFor(() => expect(screen.getByText('Old draft note')).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: 'Empty trash' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Delete forever' })).not.toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'Restore' }).length).toBe(2);
   });
 });

@@ -1,236 +1,354 @@
-import { rowTap, rowTarget } from '../components/ui/row.tsx';
-import { useDocumentTitle } from '../lib/document-title.ts';
-import { cn } from '../lib/utils.ts';
-import { inboxEntryLabel } from '@organizer/shared';
-import type { SearchItem } from '@organizer/shared';
-import { useEffect, useState } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router';
-import { itemsOf } from '../api/para.ts';
-import { itemUrl, normalizeQuery, searchable, useSearch } from '../api/people.ts';
-import { Highlight, useDebounced } from '../components/search/SearchPalette.tsx';
-import { LoadMore } from '../components/SortableList.tsx';
-import { KindIcon } from '../components/storage/pickers.tsx';
-import { Button } from '../components/ui/button.tsx';
-import { pushRecent } from '../lib/recent.ts';
+import type { ParaRole, QueryParams, SearchHit } from '@organizer/shared';
+import {
+  Archive,
+  Calendar as CalendarIcon,
+  CheckSquare,
+  FileText,
+  FolderKanban,
+  Search as SearchIcon,
+} from 'lucide-react';
+import { useMemo, type ReactNode } from 'react';
+import { useNavigate, useParams, useSearchParams } from 'react-router';
+import { useSearch } from '../api/entities.ts';
+import { useSpaces } from '../api/hooks.ts';
+import { EntityView } from '../components/entity/EntityView.tsx';
 import { Page } from '../components/Page.tsx';
-import { PageHeader } from './PageHeader.tsx';
-import { SearchInput } from '../components/ui/field.tsx';
+import { Button } from '../components/ui/button.tsx';
+import { EmptyState, Skeleton } from '../components/ui/empty-state.tsx';
+import { EntityRow } from '../components/ui/entity-row.tsx';
+import { Checkbox, TextInput } from '../components/ui/field.tsx';
+import { FilterBar, type ActiveFilterChip } from '../components/ui/filter-bar.tsx';
+import { PageHeader } from '../components/ui/page-header.tsx';
+import { Select } from '../components/ui/select.tsx';
+import { formatDateTime } from '../lib/dates.ts';
+import { useDocumentTitle } from '../lib/document-title.ts';
 
-// Search results (SR-*, NV-05): the query in the URL (`?q=`), type and place filters, "All spaces",
-// cursor loading and the hint when document text was not searched.
-
-type TypeFilter = 'task' | 'document' | 'event' | 'project' | 'area';
-type PlaceFilter = 'inbox' | 'resources' | 'archive';
-const typeLabels: Record<TypeFilter, string> = {
-  task: 'Tasks',
-  document: 'Documents',
-  event: 'Events',
-  project: 'Projects',
-  area: 'Areas',
-};
-const placeLabels: Record<PlaceFilter, string> = {
+const ROLE_LABELS: Record<ParaRole, string> = {
   inbox: 'Inbox',
-  resources: 'Resources',
-  archive: 'Archive',
+  project: 'Project',
+  area: 'Area',
+  resource: 'Resource',
 };
 
-/**
- * Where a result lives: archived → Archive; else its `home` (`inbox`, `resources`: folders and items
- * in Resources, the root included); tasks in Tasks, events in Calendar, projects and areas → none.
- */
-export function placeOf(r: SearchItem): PlaceFilter | null {
-  if (r.archived) return 'archive';
-  if (r.home === 'inbox' || r.home === 'resources') return r.home;
-  return null;
+const ROLE_OPTIONS = [
+  { value: 'all', label: 'All roles' },
+  { value: 'inbox', label: 'Inbox' },
+  { value: 'project', label: 'Project' },
+  { value: 'area', label: 'Area' },
+  { value: 'resource', label: 'Resource' },
+];
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** The results that pass the filters (none chosen in a group: that group lets everything through). */
-export function filterResults(
-  items: SearchItem[],
-  f: { types: Set<TypeFilter>; places: Set<PlaceFilter>; allSpaces: boolean; spaceId: string },
-): SearchItem[] {
-  return items.filter((r) => {
-    if (!f.allSpaces && r.spaceId !== f.spaceId) return false;
-    if (f.types.size > 0 && !f.types.has(r.type as TypeFilter)) return false;
-    if (f.places.size > 0) {
-      const p = placeOf(r);
-      if (!p || !f.places.has(p)) return false;
-    }
-    return true;
-  });
+function highlightMatch(text: string, query: string): ReactNode {
+  const terms = query
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length > 0);
+  if (terms.length === 0) return text;
+  const pattern = new RegExp(`(${terms.map(escapeRegExp).join('|')})`, 'gi');
+  const parts = text.split(pattern);
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? (
+      <mark key={idx} className="rounded bg-primary-soft px-0.5 text-on-primary-soft">
+        {part}
+      </mark>
+    ) : (
+      part
+    ),
+  );
 }
 
-function toggle<T>(set: Set<T>, v: T): Set<T> {
-  const next = new Set(set);
-  if (next.has(v)) next.delete(v);
-  else next.add(v);
-  return next;
+function hitIcon(hit: SearchHit) {
+  if (hit.isTask) return <CheckSquare className="size-4" aria-hidden="true" />;
+  if (hit.hasEvent) return <CalendarIcon className="size-4" aria-hidden="true" />;
+  if (hit.hasDoc) return <FileText className="size-4" aria-hidden="true" />;
+  return <FolderKanban className="size-4" aria-hidden="true" />;
 }
 
 export function SearchPage() {
   useDocumentTitle('Search');
   const { spaceId = '' } = useParams();
-  const [params, setParams] = useSearchParams();
-  const q = params.get('q') ?? '';
-  const [text, setText] = useState(q);
-  const debounced = useDebounced(text, 300);
-  useEffect(() => {
-    const n = normalizeQuery(debounced);
-    if (n !== q) setParams(n ? { q: n } : {}, { replace: true });
-    // only a new typed value updates the URL
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [debounced]);
-  const [types, setTypes] = useState<Set<TypeFilter>>(new Set());
-  const [places, setPlaces] = useState<Set<PlaceFilter>>(new Set());
-  const [allSpaces, setAllSpaces] = useState(false);
-  const search = useSearch(q, spaceId);
-  const items = filterResults(itemsOf<SearchItem>(search.data), {
-    types,
-    places,
-    allSpaces,
-    spaceId,
-  });
-  const textSearched = search.data?.pages[0]?.textSearched ?? true;
-  // the filters work on loaded pages: when they hide a whole page, load a few more by themselves
-  const pagesLoaded = search.data?.pages.length ?? 0;
-  const { hasNextPage, isFetchingNextPage, fetchNextPage, isFetchNextPageError } = search;
-  // a failed page stops every automatic load (no request loop) until Retry
-  useEffect(() => {
-    if (
-      items.length === 0 &&
-      hasNextPage &&
-      !isFetchingNextPage &&
-      !isFetchNextPageError &&
-      pagesLoaded < 5
-    )
-      void fetchNextPage();
-  }, [
-    items.length,
-    hasNextPage,
-    isFetchingNextPage,
-    isFetchNextPageError,
-    pagesLoaded,
-    fetchNextPage,
-  ]);
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const spaces = useSpaces();
 
-  const chip = (label: string, on: boolean, onClick: () => void) => (
-    <Button
-      key={label}
-      size="sm"
-      variant={on ? 'secondary' : 'ghost'}
-      aria-pressed={on}
-      onClick={onClick}
-    >
-      {label}
-    </Button>
-  );
+  const q = searchParams.get('q') ?? '';
+  const isTask = searchParams.get('isTask') === 'true';
+  const isEvent = searchParams.get('isEvent') === 'true';
+  const hasDoc = searchParams.get('hasDoc') === 'true';
+  const paraRole = (searchParams.get('paraRole') as ParaRole | null) ?? null;
+  const includeArchived = searchParams.get('includeArchived') === 'true';
+  const allSpaces = searchParams.get('allSpaces') === 'true';
+  const selectedEntityId = searchParams.get('entity');
+
+  const spaceMap = useMemo(() => {
+    const map = new Map<string, { name: string; role: string }>();
+    for (const s of spaces.data ?? []) map.set(s.id, { name: s.name, role: s.role });
+    return map;
+  }, [spaces.data]);
+
+  const queryParams: QueryParams = useMemo(() => {
+    const params: QueryParams = {};
+    if (q.trim()) params.q = q.trim();
+    if (!allSpaces && spaceId) params.spaceId = spaceId;
+    if (paraRole) params.paraRole = paraRole;
+    if (isTask) params.isTask = 'true';
+    if (isEvent) params.hasEvent = 'true';
+    if (hasDoc) params.hasDoc = 'true';
+    if (includeArchived) params.includeArchived = 'true';
+    return params;
+  }, [q, allSpaces, spaceId, paraRole, isTask, isEvent, hasDoc, includeArchived]);
+
+  const search = useSearch(queryParams, { enabled: q.trim().length > 0 });
+  const hits = useMemo(() => search.data?.pages.flatMap((p) => p.items) ?? [], [search.data]);
+
+  const updateParam = (key: string, value: string | null) => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (value === null || value === '') next.delete(key);
+        else next.set(key, value);
+        return next;
+      },
+      { replace: true },
+    );
+  };
+
+  const clearFilters = () => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        for (const k of [
+          'isTask',
+          'isEvent',
+          'hasDoc',
+          'paraRole',
+          'includeArchived',
+          'allSpaces',
+        ]) {
+          next.delete(k);
+        }
+        return next;
+      },
+      { replace: true },
+    );
+  };
+
+  const activeChips: ActiveFilterChip[] = [];
+  if (isTask) {
+    activeChips.push({ id: 'isTask', label: 'Task', onRemove: () => updateParam('isTask', null) });
+  }
+  if (isEvent) {
+    activeChips.push({
+      id: 'isEvent',
+      label: 'Event',
+      onRemove: () => updateParam('isEvent', null),
+    });
+  }
+  if (hasDoc) {
+    activeChips.push({ id: 'hasDoc', label: 'Doc', onRemove: () => updateParam('hasDoc', null) });
+  }
+  if (paraRole) {
+    activeChips.push({
+      id: 'paraRole',
+      label: 'Role',
+      value: ROLE_LABELS[paraRole],
+      onRemove: () => updateParam('paraRole', null),
+    });
+  }
+  if (includeArchived) {
+    activeChips.push({
+      id: 'includeArchived',
+      label: 'Include archived',
+      onRemove: () => updateParam('includeArchived', null),
+    });
+  }
+  if (allSpaces) {
+    activeChips.push({
+      id: 'allSpaces',
+      label: 'All spaces',
+      onRemove: () => updateParam('allSpaces', null),
+    });
+  }
+
+  const selectedHit = hits.find((h) => h.id === selectedEntityId);
+  const sheetSpaceId = selectedHit?.spaceId ?? spaceId;
+  const sheetRole = spaceMap.get(sheetSpaceId)?.role;
+  const readOnly = sheetRole === 'viewer';
 
   return (
     <Page width="wide">
-      <PageHeader title="Search" />
-      <label className="flex max-w-xl flex-col gap-1 text-sm">
-        <span className="sr-only">Search</span>
-        <SearchInput
-          aria-label="Search"
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          placeholder="Search titles and document text"
-        />
-      </label>
-      <div className="mt-4 flex flex-wrap items-center gap-1">
-        <div role="group" aria-label="Types" className="flex flex-wrap gap-1">
-          {(Object.keys(typeLabels) as TypeFilter[]).map((t) =>
-            chip(typeLabels[t], types.has(t), () => setTypes(toggle(types, t))),
-          )}
-        </div>
-        <span aria-hidden="true" className="mx-2 h-5 w-px bg-border" />
-        <div role="group" aria-label="Places" className="flex flex-wrap gap-1">
-          {(Object.keys(placeLabels) as PlaceFilter[]).map((p) =>
-            chip(placeLabels[p], places.has(p), () => setPlaces(toggle(places, p))),
-          )}
-        </div>
-        <span aria-hidden="true" className="mx-2 h-5 w-px bg-border" />
-        {chip('All spaces', allSpaces, () => setAllSpaces(!allSpaces))}
-      </div>
-      {search.isSuccess && !textSearched && (
-        <p className="mt-3 text-sm text-muted">Type 3+ characters to search document text</p>
-      )}
-      <section aria-label="Search results" className="mt-4">
-        {!searchable(q) ? (
-          <p className="px-4 py-2 text-muted">Type at least 2 characters to search.</p>
-        ) : search.isPending ? (
-          <p aria-busy="true" className="py-8 text-center text-muted">
-            Searching…
-          </p>
-        ) : search.isError && !isFetchNextPageError ? (
-          <div className="flex flex-col items-center gap-3 py-8 text-center">
-            <p>Couldn’t search.</p>
-            <Button variant="secondary" onClick={() => void search.refetch()}>
-              Retry
-            </Button>
-          </div>
-        ) : items.length === 0 ? (
-          <p className="rounded-xl border border-border-card bg-surface-raised px-6 py-12 text-center text-muted">
-            {search.hasNextPage ? 'No results on the pages loaded so far.' : 'No results.'}
-          </p>
-        ) : (
-          <ul className="flex flex-col divide-y divide-border rounded-xl border border-border-card bg-surface-raised">
-            {items.map((r) => (
-              <li
-                key={`${r.type}:${r.id}`}
-                className={cn('flex items-start gap-3 px-4 py-2.5', rowTap)}
-              >
-                <span>
-                  <KindIcon kind={r.type} tile />
-                </span>
-                <div className="flex min-w-0 flex-1 flex-col">
-                  <Link
-                    to={itemUrl(r)}
-                    onClick={() =>
-                      pushRecent({ type: r.type, id: r.id, title: r.title, spaceId: r.spaceId })
-                    }
-                    className={cn('truncate text-[15px] text-ink hover:underline', rowTarget)}
-                  >
-                    <Highlight text={inboxEntryLabel(r)} q={q} />
-                  </Link>
-                  <span className="truncate text-xs text-muted">
-                    {[
-                      allSpaces ? r.spaceName : '',
-                      ...r.homePath.map((h) => h.title),
-                      r.archived ? 'Archived' : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' › ')}
-                  </span>
-                  {r.snippet && (
-                    <span className="mt-1 text-xs text-muted">
-                      {r.snippet.text.slice(0, r.snippet.match[0])}
-                      <mark className="rounded-sm bg-transparent font-semibold text-primary">
-                        {r.snippet.text.slice(r.snippet.match[0], r.snippet.match[1])}
-                      </mark>
-                      {r.snippet.text.slice(r.snippet.match[1])}
-                    </span>
-                  )}
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-        {isFetchNextPageError && !isFetchingNextPage ? (
-          <div role="alert" className="mt-4 flex items-center justify-center gap-3 text-sm">
-            <span>Couldn’t load more</span>
-            <Button variant="secondary" size="sm" onClick={() => void fetchNextPage()}>
-              Retry
-            </Button>
-          </div>
-        ) : (
-          <LoadMore
-            hasMore={search.hasNextPage}
-            loading={search.isFetchingNextPage}
-            onLoad={() => void search.fetchNextPage()}
+      <PageHeader title="Search" subtitle="Search across entities, tasks, events, and documents." />
+
+      <div className="flex flex-col gap-4">
+        <div className="relative">
+          <SearchIcon
+            className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted"
+            aria-hidden="true"
           />
+          <TextInput
+            type="search"
+            aria-label="Search entities"
+            placeholder="Search by title or content…"
+            value={q}
+            onChange={(e) => updateParam('q', e.target.value)}
+            className="pl-9"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 rounded-xl border border-border-card bg-surface-raised p-3">
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="inline-flex items-center gap-2 text-sm text-ink">
+              <Checkbox
+                checked={isTask}
+                onChange={(e) => updateParam('isTask', e.target.checked ? 'true' : null)}
+              />
+              <span>Task</span>
+            </label>
+            <label className="inline-flex items-center gap-2 text-sm text-ink">
+              <Checkbox
+                checked={isEvent}
+                onChange={(e) => updateParam('isEvent', e.target.checked ? 'true' : null)}
+              />
+              <span>Event</span>
+            </label>
+            <label className="inline-flex items-center gap-2 text-sm text-ink">
+              <Checkbox
+                checked={hasDoc}
+                onChange={(e) => updateParam('hasDoc', e.target.checked ? 'true' : null)}
+              />
+              <span>Doc</span>
+            </label>
+            <label className="inline-flex items-center gap-2 text-sm text-ink">
+              <Checkbox
+                checked={includeArchived}
+                onChange={(e) => updateParam('includeArchived', e.target.checked ? 'true' : null)}
+              />
+              <span>Archive</span>
+            </label>
+            <label className="inline-flex items-center gap-2 text-sm text-ink">
+              <Checkbox
+                checked={allSpaces}
+                onChange={(e) => updateParam('allSpaces', e.target.checked ? 'true' : null)}
+              />
+              <span>All spaces</span>
+            </label>
+          </div>
+
+          <div className="w-40">
+            <Select
+              aria-label="Filter by PARA role"
+              value={paraRole ?? 'all'}
+              options={ROLE_OPTIONS}
+              onValueChange={(v) => updateParam('paraRole', v === 'all' ? null : v)}
+            />
+          </div>
+        </div>
+
+        {activeChips.length > 0 && <FilterBar filters={activeChips} onClearAll={clearFilters} />}
+
+        {q.trim().length === 0 ? (
+          <EmptyState
+            icon={<SearchIcon className="size-5" aria-hidden="true" />}
+            title="Start typing to search"
+            description="Find tasks, events, documents, projects, areas, and resources."
+          />
+        ) : search.isPending ? (
+          <div aria-busy="true" className="flex flex-col gap-2">
+            <Skeleton className="h-12" />
+            <Skeleton className="h-12" />
+            <Skeleton className="h-12" />
+          </div>
+        ) : search.isError ? (
+          <EmptyState
+            title="Couldn’t run search"
+            description="Check your connection and try again."
+            action={
+              <Button variant="secondary" onClick={() => void search.refetch()}>
+                Retry
+              </Button>
+            }
+          />
+        ) : hits.length === 0 ? (
+          <EmptyState
+            icon={<SearchIcon className="size-5" aria-hidden="true" />}
+            title="No matches found"
+            description={`No results for “${q.trim()}”. Try different keywords or clear filters.`}
+          />
+        ) : (
+          <div className="flex flex-col gap-2">
+            <p className="text-xs text-muted">
+              {hits.length} {hits.length === 1 ? 'result' : 'results'}
+              {search.hasNextPage ? '+' : ''}
+            </p>
+            <ul
+              aria-label="Search results"
+              className="flex flex-col divide-y divide-border rounded-xl border border-border-card bg-surface-raised"
+            >
+              {hits.map((hit) => {
+                const spaceName = spaceMap.get(hit.spaceId)?.name;
+                return (
+                  <li key={hit.id} className="p-1">
+                    <EntityRow
+                      icon={hitIcon(hit)}
+                      title={hit.title}
+                      roleBadge={ROLE_LABELS[hit.paraRole]}
+                      selected={selectedEntityId === hit.id}
+                      onClick={() => updateParam('entity', hit.id)}
+                      chips={
+                        <>
+                          {hit.archivedAt && (
+                            <span className="inline-flex items-center gap-1 rounded bg-attention-soft px-1.5 py-0.5 text-[11px] font-medium text-attention-ink">
+                              <Archive className="size-3" aria-hidden="true" />
+                              Archived
+                            </span>
+                          )}
+                          {allSpaces && spaceName && (
+                            <span className="rounded bg-surface px-1.5 py-0.5 text-[11px] text-muted">
+                              {spaceName}
+                            </span>
+                          )}
+                        </>
+                      }
+                      meta={formatDateTime(hit.updatedAt)}
+                    />
+                    <div className="px-10 pb-2 text-xs text-muted">
+                      <span className="sr-only">Match: </span>
+                      {hit.snippet ? highlightMatch(hit.snippet, q) : highlightMatch(hit.title, q)}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+
+            {search.hasNextPage && (
+              <div className="flex justify-center pt-2">
+                <Button
+                  variant="secondary"
+                  disabled={search.isFetchingNextPage}
+                  onClick={() => void search.fetchNextPage()}
+                >
+                  {search.isFetchingNextPage ? 'Loading…' : 'Load more'}
+                </Button>
+              </div>
+            )}
+          </div>
         )}
-      </section>
+      </div>
+
+      {selectedEntityId && (
+        <EntityView
+          entityId={selectedEntityId}
+          spaceId={sheetSpaceId}
+          mode="sheet"
+          readOnly={readOnly}
+          onClose={() => updateParam('entity', null)}
+          onExpand={() => void navigate(`/s/${sheetSpaceId}/e/${selectedEntityId}`)}
+        />
+      )}
     </Page>
   );
 }

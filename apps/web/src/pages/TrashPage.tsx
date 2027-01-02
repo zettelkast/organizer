@@ -1,247 +1,325 @@
-import type { TrashItem } from '@organizer/shared';
-import { useDocumentTitle } from '../lib/document-title.ts';
-import { Trash2 } from 'lucide-react';
-import { useState } from 'react';
-import { useParams } from 'react-router';
-import { useMe, useSpaces } from '../api/hooks.ts';
-import { itemsOf, useMembers } from '../api/para.ts';
+import type { Calendar, RegistryEntity } from '@organizer/shared';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
-  daysLeft,
-  ParentTrashed,
-  labelOf,
-  useDeleteForever,
-  useEmptyTrash,
-  useRestore,
-  useTrash,
-} from '../api/storage.ts';
-import { LoadMore } from '../components/SortableList.tsx';
-import { KindIcon, kindLabels } from '../components/storage/pickers.tsx';
-import { Button, HeaderAction } from '../components/ui/button.tsx';
-import { ConfirmDialog } from '../components/ui/confirm.tsx';
-import { addedAgo } from '../lib/inbox-meta.ts';
-import { useCanEdit } from '../lib/role.ts';
-import { cn } from '../lib/utils.ts';
-import { showToast } from '../lib/toast.ts';
+  Calendar as CalendarIcon,
+  CheckSquare,
+  FileText,
+  FolderKanban,
+  RotateCcw,
+  Trash2,
+} from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { useNavigate, useParams, useSearchParams } from 'react-router';
+import { useCalendars } from '../api/calendars.ts';
+import { useApi } from '../api/context.tsx';
+import { useDeleteEntityForever, useEmptyTrash, useTrash } from '../api/entities.ts';
+import { useSpaces } from '../api/hooks.ts';
+import { activityKey, calendarsKey, entitiesKey, entityKey, trashKey } from '../api/keys.ts';
+import { EntityView } from '../components/entity/EntityView.tsx';
 import { Page } from '../components/Page.tsx';
-import { PageHeader } from './PageHeader.tsx';
+import { Button } from '../components/ui/button.tsx';
+import { CalendarDot } from '../components/ui/calendar-dot.tsx';
+import { ConfirmDialog } from '../components/ui/confirm.tsx';
+import { EmptyState, Skeleton } from '../components/ui/empty-state.tsx';
+import { EntityRow } from '../components/ui/entity-row.tsx';
+import { PageHeader } from '../components/ui/page-header.tsx';
+import { formatDateTime } from '../lib/dates.ts';
+import { useDocumentTitle } from '../lib/document-title.ts';
+import { showToast, showUpdateFailed, TOAST_MS } from '../lib/toast.ts';
 
-// Trash (TR-*, ADR-024, plan section 5, step 7): entries newest first with who deleted them, when and
-// the days left before the 30-day purge; Restore (a trashed folder above an item: restore it into the
-// Inbox instead), Delete forever and Empty trash (owners only, confirmed, not undoable).
+const RETENTION_DAYS = 30;
+const DAY_MS = 86_400_000;
 
-/** "You", a member's name, or "a former member". */
-function useDeleterName(spaceId: string) {
-  const me = useMe();
-  const members = useMembers(spaceId);
-  return (id: string | null) => {
-    if (id && id === me.data?.id) return 'you';
-    return members.data?.find((m) => m.userId === id)?.name ?? 'a former member';
-  };
+function daysLeft(deletedAt: string | null): number {
+  if (!deletedAt) return RETENTION_DAYS;
+  const elapsed = Math.floor((Date.now() - new Date(deletedAt).getTime()) / DAY_MS);
+  return Math.max(0, RETENTION_DAYS - Math.max(0, elapsed));
 }
 
-/**
- * The row meta (WTrash.dc.html): "Task · deleted by you · 2 days ago"; folders "Folder with 23 items
- * · deleted by Anna". The days left are a pill of their own (`daysLeftLabel`).
- */
-export function trashMeta(e: TrashItem, name: string, now = Date.now()): string {
-  if (e.type === 'folder' && e.itemsInside !== undefined)
-    return `Folder with ${e.itemsInside} ${e.itemsInside === 1 ? 'item' : 'items'} · deleted by ${name}`;
-  return `${kindLabels[e.type]} · deleted by ${name} · ${addedAgo(e.deletedAt, new Date(now))}`;
+function formatTrashMeta(deletedBy: string | null, deletedAt: string | null): string {
+  const who = deletedBy ? `Deleted by ${deletedBy.slice(0, 8)}` : 'Deleted';
+  const when = deletedAt ? formatDateTime(deletedAt) : 'recently';
+  const left = daysLeft(deletedAt);
+  const daysLabel = `${left} ${left === 1 ? 'day' : 'days'} left`;
+  return `${who} · ${when} · ${daysLabel}`;
 }
 
-/** "28 days left", "1 day left", "deleted today". */
-export function daysLeftLabel(e: TrashItem, now = Date.now()): string {
-  const left = daysLeft(e.purgeAt, now);
-  return left === 0 ? 'deleted today' : `${left} ${left === 1 ? 'day' : 'days'} left`;
+function entityIcon(entity: RegistryEntity) {
+  if (entity.isTask) return <CheckSquare className="size-4" aria-hidden="true" />;
+  if (entity.event) return <CalendarIcon className="size-4" aria-hidden="true" />;
+  if (entity.hasDoc) return <FileText className="size-4" aria-hidden="true" />;
+  return <FolderKanban className="size-4" aria-hidden="true" />;
 }
 
 export function TrashPage() {
   useDocumentTitle('Trash');
   const { spaceId = '' } = useParams();
-  const list = useTrash(spaceId);
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const api = useApi();
+  const qc = useQueryClient();
   const spaces = useSpaces();
-  const isOwner = spaces.data?.find((s) => s.id === spaceId)?.role === 'owner';
-  const canEdit = useCanEdit(spaceId);
-  const nameOf = useDeleterName(spaceId);
-  const restore = useRestore(spaceId);
-  const remove = useDeleteForever(spaceId);
-  // the page's clock for "N days left" and "2 days ago" (read once, render stays pure)
-  const [now] = useState(() => Date.now());
-  const empty = useEmptyTrash(spaceId);
-  const [asking, setAsking] = useState<
-    | { kind: 'inbox'; entry: TrashItem; folderTitle: string | null }
-    | { kind: 'forever'; entry: TrashItem }
-    | { kind: 'empty' }
-    | null
-  >(null);
-  const entries = itemsOf<TrashItem>(list.data);
 
-  const onRestore = (entry: TrashItem) =>
-    restore.mutate(
-      { entry },
-      {
-        onError: (err) => {
-          if (!(err instanceof ParentTrashed)) return;
-          if (entry.type === 'document' || entry.type === 'task' || entry.type === 'event')
-            setAsking({ kind: 'inbox', entry, folderTitle: err.folderTitle });
-          else
-            showToast(
-              err.folderTitle
-                ? `Restore the folder “${err.folderTitle}” first`
-                : 'Restore the folder above it first',
-              { tone: 'error' },
-            );
+  const [confirmEmpty, setConfirmEmpty] = useState(false);
+  const [confirmDeleteEntity, setConfirmDeleteEntity] = useState<RegistryEntity | null>(null);
+
+  const selectedEntityId = searchParams.get('entity');
+  const role = spaces.data?.find((s) => s.id === spaceId)?.role;
+  const readOnly = role === 'viewer';
+  const isOwner = role === 'owner';
+
+  const trash = useTrash(spaceId);
+  const calendars = useCalendars(spaceId);
+  const emptyTrash = useEmptyTrash(spaceId);
+  const deleteForever = useDeleteEntityForever(spaceId);
+
+  const entities = useMemo(() => trash.data?.pages.flatMap((p) => p.items) ?? [], [trash.data]);
+  const trashedCalendars = useMemo(
+    () => (calendars.data?.calendars ?? []).filter((c) => c.deletedAt !== null),
+    [calendars.data],
+  );
+
+  const invalidate = (entityId?: string) => {
+    void qc.invalidateQueries({ queryKey: trashKey(spaceId) });
+    void qc.invalidateQueries({ queryKey: entitiesKey(spaceId) });
+    void qc.invalidateQueries({ queryKey: activityKey(spaceId) });
+    void qc.invalidateQueries({ queryKey: calendarsKey(spaceId) });
+    if (entityId) void qc.invalidateQueries({ queryKey: entityKey(entityId) });
+  };
+
+  const redelete = useMutation({
+    mutationFn: (entity: RegistryEntity) =>
+      api.deleteEntity(entity.id, { baseVersion: entity.version }),
+    onSuccess: (entity) => invalidate(entity.id),
+    onError: () => showUpdateFailed(),
+  });
+
+  const restoreEntity = useMutation({
+    mutationFn: (entity: RegistryEntity) =>
+      api.restoreEntity(entity.id, { baseVersion: entity.version }),
+    onSuccess: (restored) => {
+      invalidate(restored.id);
+      showToast(`Restored “${restored.title}”`, {
+        duration: TOAST_MS,
+        action: {
+          label: 'Undo',
+          onClick: () => redelete.mutate(restored),
         },
+      });
+    },
+    onError: () => showUpdateFailed(),
+  });
+
+  const restoreCalendar = useMutation({
+    mutationFn: (cal: Calendar) => api.request<void>('POST', `/api/calendars/${cal.id}/restore`),
+    onSuccess: (_void, cal) => {
+      invalidate();
+      showToast(`Restored calendar “${cal.name}”`, { duration: TOAST_MS });
+    },
+    onError: () => showUpdateFailed(),
+  });
+
+  const setSelectedEntity = (id: string | null) => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (id) next.set('entity', id);
+        else next.delete('entity');
+        return next;
       },
+      { replace: true },
     );
+  };
+
+  const totalCount = entities.length + trashedCalendars.length;
 
   return (
     <Page width="wide">
       <PageHeader
         title="Trash"
-        subtitle="Items are deleted forever 30 days after they were moved here. Contents of a deleted folder or area come back with it."
+        subtitle="Items in Trash are permanently removed after 30 days."
         actions={
-          isOwner && (
-            <HeaderAction
-              disabled={entries.length === 0 || empty.isPending}
-              onClick={() => setAsking({ kind: 'empty' })}
-            >
-              <Trash2 aria-hidden="true" />
+          isOwner && totalCount > 0 ? (
+            <Button variant="danger" size="sm" onClick={() => setConfirmEmpty(true)}>
+              <Trash2 className="size-3.5" aria-hidden="true" />
               Empty trash
-            </HeaderAction>
-          )
+            </Button>
+          ) : undefined
         }
       />
-      <section aria-label="Trash entries">
-        {list.isPending ? (
-          <p aria-busy="true" className="py-8 text-center text-muted">
-            Loading…
-          </p>
-        ) : list.isError && !list.data ? (
-          <div className="flex flex-col items-center gap-3 py-8 text-center">
-            <p>Couldn’t load the Trash.</p>
-            <Button variant="secondary" onClick={() => void list.refetch()}>
+
+      {trash.isPending ? (
+        <div aria-busy="true" className="flex flex-col gap-2">
+          <Skeleton className="h-12" />
+          <Skeleton className="h-12" />
+          <Skeleton className="h-12" />
+        </div>
+      ) : trash.isError ? (
+        <EmptyState
+          title="Couldn’t load trash"
+          description="Something went wrong while fetching trashed items."
+          action={
+            <Button variant="secondary" onClick={() => void trash.refetch()}>
               Retry
             </Button>
-          </div>
-        ) : entries.length === 0 ? (
-          <div className="flex flex-col items-center gap-3 rounded-xl border border-border-card bg-surface-raised px-6 py-16 text-center">
-            <Trash2 aria-hidden="true" className="size-8 text-accent" />
-            <p className="text-muted">Trash is empty.</p>
-          </div>
-        ) : (
-          <ul className="flex flex-col divide-y divide-border rounded-xl border border-border-card bg-surface-raised">
-            {entries.map((e) => {
-              const title = labelOf(e);
-              return (
-                <li
-                  key={`${e.type}:${e.id}`}
-                  className="flex min-h-[54px] flex-wrap items-center gap-3 px-4 py-1.5"
-                >
-                  <KindIcon kind={e.type} tile />
-                  <div className="flex min-w-0 flex-1 flex-col">
-                    <span className="truncate text-[15px] text-ink">{title}</span>
-                    <span className="text-[13px] text-muted">
-                      {trashMeta(e, nameOf(e.deletedBy), now)}
-                    </span>
-                  </div>
-                  <span
-                    className={cn(
-                      'shrink-0 rounded-full px-2 py-0.5 text-xs',
-                      daysLeft(e.purgeAt, now) <= 3
-                        ? 'bg-danger-bg text-danger'
-                        : 'bg-plum-soft text-on-plum-soft',
-                    )}
-                  >
-                    {daysLeftLabel(e, now)}
-                  </span>
-                  {canEdit && (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      aria-label={`Restore ${title}`}
-                      onClick={() => onRestore(e)}
-                    >
-                      Restore
-                    </Button>
-                  )}
-                  {isOwner && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      aria-label={`Delete forever ${title}`}
-                      onClick={() => setAsking({ kind: 'forever', entry: e })}
-                    >
-                      Delete forever
-                    </Button>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        )}
-        <LoadMore
-          hasMore={list.hasNextPage}
-          loading={list.isFetchingNextPage}
-          onLoad={() => void list.fetchNextPage()}
+          }
         />
-        <p className="mt-4 text-[13px] text-muted">
-          Viewers can see the trash but cannot restore. Deleted spaces are in the space switcher
-          under “Deleted spaces”.
-        </p>
-      </section>
+      ) : totalCount === 0 ? (
+        <EmptyState
+          icon={<Trash2 className="size-5" aria-hidden="true" />}
+          title="Trash is empty"
+          description="Deleted items and calendars appear here for 30 days before permanent removal."
+        />
+      ) : (
+        <div className="flex flex-col gap-6">
+          {entities.length > 0 && (
+            <section aria-labelledby="trash-entities-heading">
+              <h2
+                id="trash-entities-heading"
+                className="mb-2 text-xs font-semibold tracking-wide text-muted uppercase"
+              >
+                Entities ({entities.length})
+              </h2>
+              <ul className="flex flex-col divide-y divide-border rounded-xl border border-border-card bg-surface-raised">
+                {entities.map((entity) => (
+                  <li key={entity.id} className="p-1">
+                    <EntityRow
+                      icon={entityIcon(entity)}
+                      title={entity.title}
+                      selected={selectedEntityId === entity.id}
+                      onClick={() => setSelectedEntity(entity.id)}
+                      meta={formatTrashMeta(entity.deletedBy, entity.deletedAt)}
+                      actions={
+                        !readOnly ? (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={restoreEntity.isPending}
+                              onClick={() => restoreEntity.mutate(entity)}
+                            >
+                              <RotateCcw className="size-3.5" aria-hidden="true" />
+                              Restore
+                            </Button>
+                            {isOwner && (
+                              <Button
+                                size="sm"
+                                variant="danger"
+                                onClick={() => setConfirmDeleteEntity(entity)}
+                              >
+                                Delete forever
+                              </Button>
+                            )}
+                          </>
+                        ) : undefined
+                      }
+                    />
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          {trashedCalendars.length > 0 && (
+            <section aria-labelledby="trash-calendars-heading">
+              <h2
+                id="trash-calendars-heading"
+                className="mb-2 text-xs font-semibold tracking-wide text-muted uppercase"
+              >
+                Calendars ({trashedCalendars.length})
+              </h2>
+              <ul className="flex flex-col divide-y divide-border rounded-xl border border-border-card bg-surface-raised">
+                {trashedCalendars.map((cal) => (
+                  <li key={cal.id} className="p-1">
+                    <EntityRow
+                      icon={<CalendarDot color={cal.color} size="md" />}
+                      title={cal.name}
+                      roleBadge="Calendar"
+                      meta={formatTrashMeta(cal.deletedBy, cal.deletedAt)}
+                      actions={
+                        !readOnly ? (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={restoreCalendar.isPending}
+                            onClick={() => restoreCalendar.mutate(cal)}
+                          >
+                            <RotateCcw className="size-3.5" aria-hidden="true" />
+                            Restore
+                          </Button>
+                        ) : undefined
+                      }
+                    />
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          {trash.hasNextPage && (
+            <div className="flex justify-center pt-2">
+              <Button
+                variant="secondary"
+                disabled={trash.isFetchingNextPage}
+                onClick={() => void trash.fetchNextPage()}
+              >
+                {trash.isFetchingNextPage ? 'Loading…' : 'Load more'}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
 
       <ConfirmDialog
-        open={asking?.kind === 'inbox'}
-        title="Its folder is in the Trash"
-        description={
-          asking?.kind === 'inbox'
-            ? `${
-                asking.folderTitle
-                  ? `The folder “${asking.folderTitle}” is in the Trash.`
-                  : 'A folder above it is in the Trash.'
-              } Restore “${labelOf(asking.entry)}” to the Inbox instead?`
-            : undefined
-        }
-        confirmLabel="Restore to Inbox"
-        onCancel={() => setAsking(null)}
-        onConfirm={() => {
-          if (asking?.kind === 'inbox') restore.mutate({ entry: asking.entry, toInbox: true });
-          setAsking(null);
-        }}
-      />
-      <ConfirmDialog
-        open={asking?.kind === 'forever'}
-        title={
-          asking?.kind === 'forever'
-            ? `Delete “${labelOf(asking.entry)}” forever?`
-            : 'Delete forever?'
-        }
-        description={
-          asking?.kind === 'forever' && asking.entry.type === 'folder' && asking.entry.itemsInside
-            ? `The ${asking.entry.itemsInside} items inside are deleted with it. This can’t be undone.`
-            : 'This can’t be undone.'
-        }
-        confirmLabel="Delete forever"
-        destructive
-        onCancel={() => setAsking(null)}
-        onConfirm={() => {
-          if (asking?.kind === 'forever') remove.mutate(asking.entry);
-          setAsking(null);
-        }}
-      />
-      <ConfirmDialog
-        open={asking?.kind === 'empty'}
-        title="Empty the trash?"
-        description="Everything in the trash is deleted forever. This can’t be undone."
+        open={confirmEmpty}
+        title="Empty trash?"
+        description="Every item in Trash will be permanently deleted. This cannot be undone."
         confirmLabel="Empty trash"
         destructive
-        onCancel={() => setAsking(null)}
+        pending={emptyTrash.isPending}
+        onCancel={() => setConfirmEmpty(false)}
         onConfirm={() => {
-          empty.mutate();
-          setAsking(null);
+          emptyTrash.mutate(undefined, {
+            onSuccess: (res) => {
+              setConfirmEmpty(false);
+              showToast(`Permanently deleted ${res.deletedCount} items`, { duration: TOAST_MS });
+            },
+            onError: () => showUpdateFailed(),
+          });
         }}
       />
+
+      <ConfirmDialog
+        open={Boolean(confirmDeleteEntity)}
+        title={`Delete “${confirmDeleteEntity?.title ?? ''}” forever?`}
+        description="This item will be permanently removed and cannot be restored."
+        confirmLabel="Delete forever"
+        destructive
+        pending={deleteForever.isPending}
+        onCancel={() => setConfirmDeleteEntity(null)}
+        onConfirm={() => {
+          if (!confirmDeleteEntity) return;
+          const target = confirmDeleteEntity;
+          deleteForever.mutate(target.id, {
+            onSuccess: () => {
+              setConfirmDeleteEntity(null);
+              showToast(`Permanently deleted “${target.title}”`, { duration: TOAST_MS });
+            },
+            onError: () => showUpdateFailed(),
+          });
+        }}
+      />
+
+      {selectedEntityId && (
+        <EntityView
+          entityId={selectedEntityId}
+          spaceId={spaceId}
+          mode="sheet"
+          readOnly
+          onClose={() => setSelectedEntity(null)}
+          onExpand={() => void navigate(`/s/${spaceId}/e/${selectedEntityId}`)}
+        />
+      )}
     </Page>
   );
 }

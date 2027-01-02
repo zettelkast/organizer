@@ -1,281 +1,212 @@
-import type { ArchiveEntry } from '@organizer/shared';
-import { useDocumentTitle } from '../lib/document-title.ts';
-import { Archive } from 'lucide-react';
-import { useState } from 'react';
-import { Link, useParams } from 'react-router';
-import { documentPath } from '../api/documents.ts';
-import { useMe } from '../api/hooks.ts';
-import { itemsOf, useMembers } from '../api/para.ts';
-import { labelOf, useArchive, useTrashEntry, useUnarchive } from '../api/storage.ts';
-import { LoadMore } from '../components/SortableList.tsx';
-import { useDebounced } from '../components/search/SearchPalette.tsx';
-import { KindIcon, kindLabels } from '../components/storage/pickers.tsx';
-import { PanelLayout, usePanelLink } from '../components/task/PanelLayout.tsx';
-import { Button } from '../components/ui/button.tsx';
-import { formatDate, todayLocal } from '../lib/dates.ts';
-import { useCanEdit } from '../lib/role.ts';
-import { useNarrow } from '../lib/breakpoint.ts';
-import { cn } from '../lib/utils.ts';
-import { rowControl, rowTap, rowTarget } from '../components/ui/row.tsx';
-import { FilterBar, showResults } from '../components/ui/filter-sheet.tsx';
+import type { ParaRole, RegistryEntity } from '@organizer/shared';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import {
+  Archive,
+  ArchiveRestore,
+  Calendar as CalendarIcon,
+  CheckSquare,
+  FileText,
+  FolderKanban,
+} from 'lucide-react';
+import { useMemo } from 'react';
+import { useNavigate, useParams, useSearchParams } from 'react-router';
+import { useApi } from '../api/context.tsx';
+import { useArchive } from '../api/entities.ts';
+import { useSpaces } from '../api/hooks.ts';
+import { activityKey, archiveKey, entitiesKey, entityKey } from '../api/keys.ts';
+import { EntityView } from '../components/entity/EntityView.tsx';
 import { Page } from '../components/Page.tsx';
-import { PageHeader } from './PageHeader.tsx';
-import { SearchInput } from '../components/ui/field.tsx';
+import { Button } from '../components/ui/button.tsx';
+import { EmptyState, Skeleton } from '../components/ui/empty-state.tsx';
+import { EntityRow } from '../components/ui/entity-row.tsx';
+import { PageHeader } from '../components/ui/page-header.tsx';
+import { formatDateTime } from '../lib/dates.ts';
+import { useDocumentTitle } from '../lib/document-title.ts';
+import { showToast, showUpdateFailed, TOAST_MS } from '../lib/toast.ts';
 
-// Archive (AR-*, ADR-021, plan section 5, step 7): archived projects, areas, folders and items grouped
-// by kind, newest first; Unarchive (the toast says where it went when its place is gone); archived
-// items open read only (their own pages and panels show "archived and read only"). Delete moves an
-// entry to the Trash, still archived (PA-20), with Undo.
+const ROLE_ORDER: ParaRole[] = ['project', 'area', 'resource', 'inbox'];
 
-type Kind = ArchiveEntry['type'];
-/**
- * WArchive.dc.html groups; tasks and events are not Resources (2026-12-28), so items are split by
- * kind: Inbox (inbox entries, 0009; first, like the API's sections), Projects, Areas, Folders,
- * Documents, Tasks, Calendar.
- */
-const groups: { kinds: Kind[]; label: string }[] = [
-  { kinds: ['inbox'], label: 'Inbox' },
-  { kinds: ['project'], label: 'Projects' },
-  { kinds: ['area'], label: 'Areas' },
-  { kinds: ['folder'], label: 'Folders' },
-  { kinds: ['document'], label: 'Documents' },
-  { kinds: ['task'], label: 'Tasks' },
-  { kinds: ['event'], label: 'Calendar' },
-];
+const GROUP_LABELS: Record<ParaRole, string> = {
+  project: 'Projects',
+  area: 'Areas',
+  resource: 'Resources',
+  inbox: 'Inbox',
+};
 
-const dayMonth = (instant: string) => formatDate(todayLocal(new Date(instant)));
-
-/**
- * WArchive.dc.html meta lines: "Completed · archived 2 Nov by you" (project), "Archived 1 Dec · 14
- * linked items" (area), "Task · done · archived 20 Nov", "Event · 12 Oct · archived 13 Oct",
- * "Document · archived 3 Mar" (by whom only when known; parts the server does not send are left out).
- */
-export function archiveMeta(e: ArchiveEntry, name: (id: string) => string | undefined): string {
-  const who = e.archivedBy ? name(e.archivedBy) : undefined;
-  const archived = `archived ${dayMonth(e.archivedAt)}${who ? ` by ${who}` : ''}`;
-  if (e.type === 'area') {
-    const n = e.linkCount;
-    return [
-      `A${archived.slice(1)}`,
-      n === undefined ? null : `${n} linked ${n === 1 ? 'item' : 'items'}`,
-    ]
-      .filter(Boolean)
-      .join(' · ');
-  }
-  if (e.type === 'project' && e.status)
-    return `${e.status === 'completed' ? 'Completed' : 'Active'} · ${archived}`;
-  const parts: string[] = [kindLabels[e.type]];
-  if (e.type === 'task' && e.done) parts.push('done');
-  if (e.type === 'event') {
-    if (e.allDay && e.startDate) parts.push(formatDate(e.startDate));
-    else if (e.startsAt) parts.push(dayMonth(e.startsAt));
-  }
-  parts.push(archived);
-  return parts.join(' · ');
+function entityIcon(entity: RegistryEntity) {
+  if (entity.isTask) return <CheckSquare className="size-4" aria-hidden="true" />;
+  if (entity.event) return <CalendarIcon className="size-4" aria-hidden="true" />;
+  if (entity.hasDoc) return <FileText className="size-4" aria-hidden="true" />;
+  return <FolderKanban className="size-4" aria-hidden="true" />;
 }
 
 export function ArchivePage() {
   useDocumentTitle('Archive');
   const { spaceId = '' } = useParams();
-  const base = `/s/${spaceId}/archive`;
-  return (
-    <PanelLayout base={base}>
-      <ArchiveContent spaceId={spaceId} base={base} />
-    </PanelLayout>
-  );
-}
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const api = useApi();
+  const qc = useQueryClient();
+  const spaces = useSpaces();
 
-function ArchiveContent({ spaceId, base }: { spaceId: string; base: string }) {
-  const [q, setQ] = useState('');
-  // like the search palette: one request after typing pauses
-  const debounced = useDebounced(q.trim(), 250);
-  const list = useArchive(spaceId, debounced);
-  const canEdit = useCanEdit(spaceId);
-  const unarchive = useUnarchive(spaceId);
-  const trash = useTrashEntry(spaceId);
-  const entries = itemsOf<ArchiveEntry>(list.data);
-  const me = useMe();
-  const members = useMembers(spaceId);
-  const nameOf = (id: string) =>
-    id === me.data?.id ? 'you' : members.data?.find((m) => m.userId === id)?.name;
-  const narrow = useNarrow();
-  const search = (className: string) => (
-    <SearchInput
-      aria-label="Filter archive"
-      placeholder="Filter archive"
-      value={q}
-      onChange={(e) => setQ(e.target.value)}
-      className={className}
-    />
-  );
+  const selectedEntityId = searchParams.get('entity');
+  const role = spaces.data?.find((s) => s.id === spaceId)?.role;
+  const readOnly = role === 'viewer';
+
+  const archive = useArchive(spaceId);
+  const items = useMemo(() => archive.data?.pages.flatMap((p) => p.items) ?? [], [archive.data]);
+
+  const grouped = useMemo(() => {
+    const map = new Map<ParaRole, RegistryEntity[]>();
+    for (const r of ROLE_ORDER) map.set(r, []);
+    for (const item of items) {
+      map.get(item.paraRole)?.push(item);
+    }
+    return ROLE_ORDER.map((r) => ({ role: r, items: map.get(r) ?? [] })).filter(
+      (g) => g.items.length > 0,
+    );
+  }, [items]);
+
+  const invalidate = (entityId: string) => {
+    void qc.invalidateQueries({ queryKey: archiveKey(spaceId) });
+    void qc.invalidateQueries({ queryKey: entitiesKey(spaceId) });
+    void qc.invalidateQueries({ queryKey: activityKey(spaceId) });
+    void qc.invalidateQueries({ queryKey: entityKey(entityId) });
+  };
+
+  const rearchive = useMutation({
+    mutationFn: (entity: RegistryEntity) =>
+      api.archiveEntity(entity.id, { baseVersion: entity.version }),
+    onSuccess: (entity) => {
+      invalidate(entity.id);
+    },
+    onError: () => showUpdateFailed(),
+  });
+
+  const unarchive = useMutation({
+    mutationFn: (entity: RegistryEntity) =>
+      api.unarchiveEntity(entity.id, { baseVersion: entity.version }),
+    onSuccess: (unarchived) => {
+      invalidate(unarchived.id);
+      showToast(`Unarchived “${unarchived.title}”`, {
+        duration: TOAST_MS,
+        action: {
+          label: 'Undo',
+          onClick: () => rearchive.mutate(unarchived),
+        },
+      });
+    },
+    onError: () => showUpdateFailed(),
+  });
+
+  const setSelectedEntity = (id: string | null) => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (id) next.set('entity', id);
+        else next.delete('entity');
+        return next;
+      },
+      { replace: true },
+    );
+  };
+
   return (
     <Page width="wide">
       <PageHeader
         title="Archive"
-        subtitle="Finished things you want to keep. Read-only until you unarchive them. Kept forever."
-        actions={narrow ? undefined : search('w-60')}
+        subtitle="Archived items are kept out of active views. Preview them or unarchive anytime."
       />
-      {narrow && (
-        <FilterBar
-          resultLabel={showResults(
-            list.isSuccess ? entries.length : undefined,
-            ['entry', 'entries'],
-            !list.hasNextPage,
-          )}
-          onReset={() => setQ('')}
-          sections={[
-            {
-              kind: 'custom',
-              id: 'q',
-              label: 'Filter by title',
-              content: search('w-full'),
-              chips: q.trim()
-                ? [{ key: 'q', label: `Title: ${q.trim()}`, onRemove: () => setQ('') }]
-                : [],
-            },
-          ]}
-        />
-      )}
-      <section aria-label="Archived" className="mt-6">
-        {list.isPending ? (
-          <p aria-busy="true" className="py-8 text-center text-muted">
-            Loading…
-          </p>
-        ) : list.isError && !list.data ? (
-          <div className="flex flex-col items-center gap-3 py-8 text-center">
-            <p>Couldn’t load the Archive.</p>
-            <Button variant="secondary" onClick={() => void list.refetch()}>
+
+      {archive.isPending ? (
+        <div aria-busy="true" className="flex flex-col gap-2">
+          <Skeleton className="h-12" />
+          <Skeleton className="h-12" />
+          <Skeleton className="h-12" />
+        </div>
+      ) : archive.isError ? (
+        <EmptyState
+          title="Couldn’t load archive"
+          description="Something went wrong while fetching archived items."
+          action={
+            <Button variant="secondary" onClick={() => void archive.refetch()}>
               Retry
             </Button>
-          </div>
-        ) : entries.length === 0 ? (
-          <div className="flex flex-col items-center gap-3 rounded-xl border border-border-card bg-surface-raised px-6 py-16 text-center">
-            <Archive aria-hidden="true" className="size-8 text-accent" />
-            <p className="text-muted">{q.trim() ? 'Nothing matches.' : 'Nothing archived.'}</p>
-          </div>
-        ) : (
-          <div className="flex flex-col gap-6">
-            {groups.map((g) => {
-              const rows = entries.filter((e) => g.kinds.includes(e.type));
-              if (rows.length === 0) return null;
-              return (
-                <section key={g.label} aria-label={g.label}>
-                  <h2 className="mb-2 text-xs font-semibold tracking-wider text-muted uppercase">
-                    {g.label} · {rows.length}
-                  </h2>
-                  <ul className="flex flex-col divide-y divide-border rounded-xl border border-border-card bg-surface-raised">
-                    {rows.map((e) => (
-                      <li
-                        key={e.id}
-                        className={cn(
-                          'flex min-h-[54px] items-center gap-3 px-4 py-1.5',
-                          opensPage(e) && rowTap,
-                        )}
-                      >
-                        <KindIcon kind={e.type} tile />
-                        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                          <EntryTitle entry={e} spaceId={spaceId} base={base} />
-                          <span className="truncate text-xs text-muted">
-                            {archiveMeta(e, nameOf)}
-                          </span>
-                        </span>
-                        {canEdit && (
+          }
+        />
+      ) : grouped.length === 0 ? (
+        <EmptyState
+          icon={<Archive className="size-5" aria-hidden="true" />}
+          title="Archive is empty"
+          description="Items you archive will be grouped here for reference."
+        />
+      ) : (
+        <div className="flex flex-col gap-6">
+          {grouped.map((group) => (
+            <section key={group.role} aria-labelledby={`archive-group-${group.role}`}>
+              <h2
+                id={`archive-group-${group.role}`}
+                className="mb-2 text-xs font-semibold tracking-wide text-muted uppercase"
+              >
+                {GROUP_LABELS[group.role]} ({group.items.length})
+              </h2>
+              <ul className="flex flex-col divide-y divide-border rounded-xl border border-border-card bg-surface-raised">
+                {group.items.map((entity) => (
+                  <li key={entity.id} className="p-1">
+                    <EntityRow
+                      icon={entityIcon(entity)}
+                      title={entity.title}
+                      selected={selectedEntityId === entity.id}
+                      onClick={() => setSelectedEntity(entity.id)}
+                      meta={
+                        entity.archivedAt
+                          ? `Archived ${formatDateTime(entity.archivedAt)}`
+                          : undefined
+                      }
+                      actions={
+                        !readOnly ? (
                           <Button
                             size="sm"
                             variant="secondary"
-                            className={rowControl}
-                            aria-label={`Unarchive ${labelOf(e)}`}
-                            disabled={unarchive.isPending && unarchive.variables?.id === e.id}
-                            onClick={() => unarchive.mutate(e)}
+                            disabled={unarchive.isPending}
+                            onClick={() => unarchive.mutate(entity)}
                           >
+                            <ArchiveRestore className="size-3.5" aria-hidden="true" />
                             Unarchive
                           </Button>
-                        )}
-                        {canEdit && (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className={rowControl}
-                            aria-label={`Delete ${labelOf(e)}`}
-                            disabled={trash.isPending && trash.variables?.id === e.id}
-                            onClick={() =>
-                              trash.mutate({ type: e.type, id: e.id, title: labelOf(e) })
-                            }
-                          >
-                            Delete
-                          </Button>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                </section>
-              );
-            })}
-          </div>
-        )}
-        <LoadMore
-          hasMore={list.hasNextPage}
-          loading={list.isFetchingNextPage}
-          onLoad={() => void list.fetchNextPage()}
+                        ) : undefined
+                      }
+                    />
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ))}
+
+          {archive.hasNextPage && (
+            <div className="flex justify-center pt-2">
+              <Button
+                variant="secondary"
+                disabled={archive.isFetchingNextPage}
+                onClick={() => void archive.fetchNextPage()}
+              >
+                {archive.isFetchingNextPage ? 'Loading…' : 'Load more'}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {selectedEntityId && (
+        <EntityView
+          entityId={selectedEntityId}
+          spaceId={spaceId}
+          mode="sheet"
+          readOnly
+          onClose={() => setSelectedEntity(null)}
+          onExpand={() => void navigate(`/s/${spaceId}/e/${selectedEntityId}`)}
         />
-      </section>
+      )}
     </Page>
   );
-}
-
-// whole-row tap (2026-12-29): the title link covers the row; Unarchive and Delete sit above it
-const titleClass = cn('min-w-0 flex-1 truncate text-[15px] text-ink hover:underline', rowTarget);
-
-/** Folders and inbox entries have no page of their own yet: their rows open nothing. */
-const opensPage = (e: ArchiveEntry) => e.type !== 'folder' && e.type !== 'inbox';
-
-/** The title, a link that opens the archived object read only (folders: no page of their own). */
-function EntryTitle({
-  entry,
-  spaceId,
-  base,
-}: {
-  entry: ArchiveEntry;
-  spaceId: string;
-  base: string;
-}) {
-  const taskLink = usePanelLink(base);
-  const eventLink = usePanelLink(base, 'event');
-  const label = labelOf(entry);
-  const from = { from: { path: base, label: 'Archive' } };
-  switch (entry.type) {
-    // folders and inbox entries (no page of their own yet, PR 12): the label only
-    case 'inbox':
-    case 'folder':
-      return <span className="min-w-0 flex-1 truncate text-[15px] text-ink">{label}</span>;
-    case 'document':
-      return (
-        <Link to={documentPath(spaceId, entry.id)} state={from} className={titleClass}>
-          {label}
-        </Link>
-      );
-    case 'project':
-    case 'area':
-      return (
-        <Link to={`/s/${spaceId}/${entry.type}s/${entry.id}`} state={from} className={titleClass}>
-          {label}
-        </Link>
-      );
-    default: {
-      const l = entry.type === 'task' ? taskLink(entry.id) : eventLink(entry.id);
-      return (
-        <Link
-          to={l.to}
-          state={l.state}
-          replace={l.replace}
-          {...(entry.type === 'task'
-            ? { 'data-task-link': entry.id }
-            : { 'data-event-link': entry.id })}
-          className={titleClass}
-        >
-          {label}
-        </Link>
-      );
-    }
-  }
 }
